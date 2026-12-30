@@ -696,8 +696,22 @@ $('#rec-btn').onclick = () => {
   const url = recState && recState.recording ? 'api/record/stop' : 'api/record/start';
   apiFetch(url, {method: 'POST'}).then(r => r.json()).then(paintRec).catch(() => {});
 };
+let updBusy = false;
 $('#upd').onclick = () => {
-  apiFetch('api/update/open', {method: 'POST'}).catch(() => {});
+  if (updBusy) return;
+  updBusy = true;
+  const btn = $('#upd'), orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '正在打开更新…';
+  apiFetch('api/update/open', {method: 'POST'})
+    .then(r => r.json())
+    .then(res => {
+      btn.textContent = (res && res.launched) ? '已打开更新窗口' : '打开更新失败';
+    })
+    .catch(() => { btn.textContent = '打开更新失败'; })
+    .finally(() => {
+      setTimeout(() => { btn.textContent = orig; btn.disabled = false; updBusy = false; }, 2500);
+    });
 };
 
 // ── 连接 ──────────────────────────────────────────────────────────────────

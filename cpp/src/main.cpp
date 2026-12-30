@@ -101,14 +101,16 @@ void posix_sig_handler(int) {
 }
 #endif
 
-std::string executable_dir() {
+std::filesystem::path executable_dir() {
 #ifdef _WIN32
-  char buf[MAX_PATH] = {};
-  const DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
-  if (n > 0 && n < MAX_PATH)
-    return std::filesystem::path(buf).parent_path().string();
+  std::wstring buf(32768, L'\0');
+  const DWORD n = GetModuleFileNameW(nullptr, buf.data(), DWORD(buf.size()));
+  if (n > 0 && n < buf.size()) {
+    buf.resize(n);
+    return std::filesystem::path(buf).parent_path();
+  }
 #endif
-  return std::filesystem::current_path().string();
+  return std::filesystem::current_path();
 }
 
 /// --queue-depth 的上限，只在 CLI 这一层拦：队列每格在渲染模式下对应一整帧
@@ -642,9 +644,9 @@ int main(int argc, char** argv) try {
   if (a.serve) {
     a.web.record_dir = a.rec.dir;
     WebCallbacks cb;
-    const auto exe_root = std::filesystem::path(executable_dir());
-    const std::string upd_ui  = (exe_root / "scripts" / "update_ui.ps1").string();
-    const std::string upd_bat = (exe_root / "update_online.bat").string();
+    const auto exe_root = executable_dir();
+    const std::filesystem::path upd_ui  = exe_root / "scripts" / "update_ui.ps1";
+    const std::filesystem::path upd_bat = exe_root / "update_online.bat";
     const int web_port = a.web.port;
     const int self_pid =
 #ifdef _WIN32
@@ -682,27 +684,54 @@ int main(int argc, char** argv) try {
 #ifdef _WIN32
       std::error_code ec;
       if (std::filesystem::is_regular_file(upd_ui, ec)) {
-        std::string cmd = "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"" +
-                          upd_ui + "\" -Port " + std::to_string(web_port);
-        STARTUPINFOA si{};
+        // 注意：
+        // 1) 不能同时传 DETACHED_PROCESS 与 CREATE_NO_WINDOW（二者在 Win32 下互斥，
+        //    会导致 powershell.exe / swim_cos.exe 因无控制台句柄立即静默退出）；
+        // 2) 直接解析系统目录下 WindowsPowerShell\v1.0\powershell.exe 绝对路径，
+        //    避免受限 PATH 下 CreateProcessW 报 ERROR_FILE_NOT_FOUND(2)；
+        // 3) 统一用 CreateProcessW 兼顾含中文的部署目录。
+        std::wstring ps_exe;
+        wchar_t sysdir[MAX_PATH]{};
+        const DWORD n = GetSystemDirectoryW(sysdir, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) {
+          const std::filesystem::path candidate =
+              std::filesystem::path(sysdir) / L"WindowsPowerShell" / L"v1.0" / L"powershell.exe";
+          if (std::filesystem::is_regular_file(candidate, ec)) {
+            ps_exe = candidate.wstring();
+          }
+        }
+        const std::wstring ps_arg0 = ps_exe.empty() ? L"powershell.exe" : (L"\"" + ps_exe + L"\"");
+        std::wstring cmd =
+            ps_arg0 +
+            L" -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"" +
+            upd_ui.wstring() + L"\" -Port " + std::to_wstring(web_port);
+        STARTUPINFOW si{};
         si.cb = sizeof si;
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
         PROCESS_INFORMATION pi{};
-        std::vector<char> mutable_cmd(cmd.begin(), cmd.end());
-        mutable_cmd.push_back('\0');
-        const std::string workdir = std::filesystem::path(upd_ui).parent_path().parent_path().string();
-        if (CreateProcessA(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE,
-                           DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+        std::vector<wchar_t> mutable_cmd(cmd.begin(), cmd.end());
+        mutable_cmd.push_back(L'\0');
+        const std::wstring workdir = upd_ui.parent_path().parent_path().wstring();
+        const wchar_t* app = ps_exe.empty() ? nullptr : ps_exe.c_str();
+        if (CreateProcessW(app, mutable_cmd.data(), nullptr, nullptr, FALSE,
+                           CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
                            nullptr, workdir.c_str(), &si, &pi)) {
+          printf("[Update] 已启动独立软件更新窗口 (PID=%lu)\n",
+                 static_cast<unsigned long>(pi.dwProcessId));
+          fflush(stdout);
           CloseHandle(pi.hThread);
           CloseHandle(pi.hProcess);
           return true;
         }
+        printf("[Update] CreateProcessW 启动 update_ui.ps1 失败 (err=%lu)，回退 update_online.bat\n",
+               static_cast<unsigned long>(GetLastError()));
+        fflush(stdout);
       }
       if (!std::filesystem::is_regular_file(upd_bat, ec)) return false;
       const auto rc = reinterpret_cast<intptr_t>(
-          ShellExecuteA(nullptr, "open", upd_bat.c_str(), nullptr,
-                        std::filesystem::path(upd_bat).parent_path().string().c_str(),
-                        SW_SHOWNORMAL));
+          ShellExecuteW(nullptr, L"open", upd_bat.c_str(), nullptr,
+                        upd_bat.parent_path().c_str(), SW_SHOWNORMAL));
       return rc > 32;
 #else
       return false;
