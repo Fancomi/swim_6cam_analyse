@@ -38,6 +38,10 @@ def export_detect(out_dir, weights, imgsz, half):
     """ultralytics 自带导出器：它会处理 head 的解码与输出拼接。"""
     from ultralytics import YOLO
     m = YOLO(weights)
+    head = m.model.model[-1]
+    if hasattr(head, 'one2one_cv2') and not getattr(head, 'end2end', False):
+        m.model.end2end = True
+        head.end2end = True
     path = m.export(format='onnx', imgsz=imgsz, half=half, simplify=True,
                     dynamic=False, opset=17, device=0)
     dst = os.path.join(out_dir, 'detect.onnx')
@@ -82,22 +86,16 @@ def export_pose(out_dir, config, ckpt, max_batch, half):
         sx, sy = net(dummy)
     print(f'[pose] {dst}  输入 [B,3,{h},{w}] half={half} maxBatch={max_batch}')
     print(f'[pose] 输出 simcc_x {tuple(sx.shape)}  simcc_y {tuple(sy.shape)}')
-    # 供 C++ 侧对齐的元信息
-    meta = dict(input_w=w, input_h=h, num_kpts=sx.shape[1],
-                simcc_x=sx.shape[2], simcc_y=sy.shape[2],
-                split_ratio=est.model.cfg.codec['simcc_split_ratio'],
-                mean=[123.675, 116.28, 103.53], std=[58.395, 57.12, 57.375])
-    return dst, meta
+    return dst
 
 
 def main():
     p = argparse.ArgumentParser(description='Plan C 模型导出为 fp16 ONNX')
     p.add_argument('--out', default=os.path.join(ROOT, 'cpp/models'))
     p.add_argument('--detect-weights', default=os.path.join(ROOT, 'weights/yolo_swim_detect.pt'))
-    p.add_argument('--detect-imgsz', type=int, default=640,
-                   help='必须与检测器训练时的 imgsz 一致（yolo_swim_detect 是 640）。'
-                        '推理期偏离训练尺度会显著掉召回：实测 1920 输入下每帧只检出 '
-                        '7.5 人，而 640 是 12 人')
+    p.add_argument('--detect-imgsz', type=int, nargs='+', default=[544, 1280],
+                   help='必须与检测器训练时的 imgsz 一致（支持 1 个数方形或 2 个数 H W 矩形；'
+                        '当前 5000 图主线 yolo_swim_detect 为 544 1280 矩形输入）')
     p.add_argument('--pose-config', default=os.path.join(ROOT, 'configs/rtmpose-m_canvas-192x256.py'))
     p.add_argument('--pose-ckpt', default=os.path.join(ROOT, 'weights/plans/planC_rtmpose_m_canvas.pth'))
     p.add_argument('--max-batch', type=int, default=40, help='pose 的最大人数')
@@ -108,13 +106,15 @@ def main():
     os.makedirs(a.out, exist_ok=True)
     half = not a.fp32
     if a.only != 'pose':
-        export_detect(a.out, a.detect_weights, a.detect_imgsz, half)
+        if len(a.detect_imgsz) == 1:
+            det_sz = a.detect_imgsz[0]
+        elif len(a.detect_imgsz) == 2:
+            det_sz = tuple(a.detect_imgsz)
+        else:
+            p.error('--detect-imgsz 只能传 1 个整数（方形）或 2 个整数（H W 矩形）')
+        export_detect(a.out, a.detect_weights, det_sz, half)
     if a.only != 'detect':
-        _dst, meta = export_pose(a.out, a.pose_config, a.pose_ckpt, a.max_batch, half)
-        import json
-        with open(os.path.join(a.out, 'pose_meta.json'), 'w') as f:
-            json.dump(meta, f, indent=2)
-        print(f'[meta] {a.out}/pose_meta.json')
+        export_pose(a.out, a.pose_config, a.pose_ckpt, a.max_batch, half)
 
 
 if __name__ == '__main__':

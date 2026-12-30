@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <filesystem>
 
 namespace swim {
 namespace {
@@ -68,29 +69,47 @@ Pipeline::Pipeline(const PipelineOptions& opt, double fps)
   opt_.validate();
   SWIM_CHECK(fps_ > 0.0, "输入帧率非法");
   SWIM_CUDA(cudaStreamCreate(&stream_));
+  SWIM_CUDA(cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking));
   ev_count_ = make_event();
 
   const int P = opt_.max_persons;
-  det_ = TrtEngine::load(opt_.models_dir + "/detect.onnx",
-                         opt_.engine_dir + "/detect.engine", "", 1, 1, 1, opt_.fp16);
+  // 若存在在线轻量包投递的 model_updates/detect.onnx（兼容现场已部署旧底包 OTA 升级），
+  // 优先加载该新模型，并将 engine 缓存独立命名为 detect_ota.engine 避免误读旧 640 裸名 engine。
+  std::string det_onnx   = opt_.models_dir + "/detect.onnx";
+  std::string det_engine = opt_.models_dir + "/detect.engine";
+  {
+    std::error_code ec;
+    const std::filesystem::path mdir = std::filesystem::path(opt_.models_dir).lexically_normal();
+    const std::filesystem::path base =
+        mdir.filename().empty() ? mdir.parent_path().parent_path() : mdir.parent_path();
+    const std::filesystem::path ota_onnx = base / "model_updates" / "detect.onnx";
+    if (std::filesystem::is_regular_file(ota_onnx, ec) &&
+        std::filesystem::file_size(ota_onnx, ec) > 0) {
+      det_onnx   = ota_onnx.string();
+      det_engine = (base / "model_updates" / "detect_ota.engine").string();
+      printf("[Pipeline] 使用在线更新检测模型 %s\n", det_onnx.c_str());
+    }
+  }
+  det_ = TrtEngine::load(det_onnx, det_engine, "", 1, 1, 1, opt_.fp16);
   // opt batch 取常见人数 8，但必须夹在 [1, P] 内：opt > max 会让
   // OptimizationProfile 非法，buildSerializedNetwork 直接返回空
   // （--max-persons 5 时曾表现为"engine 构建失败"）
   pose_ = TrtEngine::load(opt_.models_dir + "/pose.onnx",
-                          opt_.engine_dir + "/pose.engine", "input",
+                          opt_.models_dir + "/pose.engine", "input",
                           1, std::min(8, P), P, opt_.fp16);
 
-  // 形状契约：kernel 按 CLI/常量写，engine 按 ONNX 分配，两者不校验就会越界。
-  // detect 输入是 ONNX 里写死的静态形状，engine 缓存的身份戳只跟 ONNX 绑定，
-  // 不含 --detect-size —— 所以这里必须当场比对（--detect-size 1280 曾意味着
-  // 往 640² 的缓冲写 1280² 的数据）。
+  // 形状契约：支持矩形（如 1280x544）与方形（如 640x640）detect.onnx，
+  // 长边须与 --detect-size 一致且宽高均为 32 的倍数。
   const auto& din = det_->input().dims;
-  SWIM_CHECK(din.nbDims == 4 && int(din.d[2]) == opt_.detect_size &&
-                 int(din.d[3]) == opt_.detect_size,
+  SWIM_CHECK(din.nbDims == 4, "detect.onnx 输入须为 4 维 [1,3,H,W]");
+  det_h_ = int(din.d[2]);
+  det_w_ = int(din.d[3]);
+  SWIM_CHECK(det_h_ >= 64 && det_h_ % 32 == 0 &&
+                 det_w_ >= 64 && det_w_ % 32 == 0 &&
+                 std::max(det_h_, det_w_) == opt_.detect_size,
              "--detect-size " + std::to_string(opt_.detect_size) +
-                 " 与 detect.onnx 的输入 " + std::to_string(din.d[3]) + "x" +
-                 std::to_string(din.d[2]) + " 不一致（改这个参数不会重建 engine，"
-                 "请改传正确的值或重新导出 ONNX）");
+                 " 与 detect.onnx 的输入 " + std::to_string(det_w_) + "x" +
+                 std::to_string(det_h_) + " 不一致（长边须相等，且宽高均须为 32 的倍数）");
   const auto& dout = det_->output().dims;
   SWIM_CHECK(dout.nbDims == 3 && int(dout.d[1]) == kMaxDet && int(dout.d[2]) == 6,
              "detect.onnx 输出应为 [1," + std::to_string(kMaxDet) +
@@ -120,15 +139,17 @@ Pipeline::Pipeline(const PipelineOptions& opt, double fps)
   // 有了环，推理线程排完 D2H 就能去做下一帧，不必等拷贝完成（跨帧重叠）。
   alloc_ring(blob_ring_, blob_n_);
 
-  printf("[Pipeline] detect 工作区 %.1f MB, pose 工作区 %.1f MB (batch<=%d), "
+  printf("[Pipeline] detect %dx%d 工作区 %.1f MB, pose 工作区 %.1f MB (batch<=%d), "
          "回读 %.1f KB/帧 x%zu\n",
-         det_->workspace_bytes() / 1e6, pose_->workspace_bytes() / 1e6, P,
+         det_w_, det_h_, det_->workspace_bytes() / 1e6, pose_->workspace_bytes() / 1e6, P,
          blob_n_ * sizeof(float) / 1e3, blob_ring_.size());
 }
 
 Pipeline::~Pipeline() {
+  if (copy_stream_) cudaStreamSynchronize(copy_stream_);
+  if (stream_) cudaStreamSynchronize(stream_);
   for (void* p : {(void*)d_blob_, (void*)d_count_, (void*)d_centers_,
-                  (void*)d_scales_})
+                  (void*)d_scales_, (void*)d_scaled_})
     if (p) cudaFree(p);
   if (h_count_) cudaFreeHost(h_count_);
   for (auto& s : blob_ring_) {
@@ -140,6 +161,7 @@ Pipeline::~Pipeline() {
     if (s.ready) cudaEventDestroy(s.ready);
   }
   if (ev_count_) cudaEventDestroy(ev_count_);
+  if (copy_stream_) cudaStreamDestroy(copy_stream_);
   if (stream_) cudaStreamDestroy(stream_);
 }
 
@@ -152,15 +174,17 @@ void Pipeline::alloc_frame_ring(int w, int h) {
 }
 
 int Pipeline::infer_frame(const GpuFrame& f, Slot<float>& blob) {
-  const auto lb = Letterbox::make(f.w, f.h, opt_.detect_size);
+  const auto lb = Letterbox::make(f.w, f.h, det_w_, det_h_);
 
   // 1~4 阶段之间没有 CPU 依赖，全部排进同一 stream 不做中间同步；
+  // 若帧源附带了异步完成事件（H2D / 拼接），用流间等待交给 GPU 调度，不阻塞 CPU。
   // 只在需要读回框数时等一次（pose 的 batch 取决于它，无法避免）。
   {
     SWIM_TIME(timers_, "1_pre+detect");
+    if (f.ready) SWIM_CUDA(cudaStreamWaitEvent(stream_, f.ready, 0));
     launch_preprocess(f.data, f.w, f.h,
                       static_cast<__half*>(det_->input().ptr),
-                      opt_.detect_size, lb, stream_);
+                      det_w_, det_h_, lb, stream_);
     det_->enqueue(stream_);
     // yolo26 是 end2end（NMS 已内置），这里只做阈值筛选与坐标还原
     launch_filter_boxes(static_cast<const float*>(det_->output().ptr), kMaxDet,
@@ -203,6 +227,7 @@ int Pipeline::infer_frame(const GpuFrame& f, Slot<float>& blob) {
 
 void Pipeline::infer_loop(FrameSource& src) {
   GpuFrame f;
+  prev_copy_ev_ = nullptr;
   for (;;) {
     {
       // 单独计时：解码线程供不上帧时，这一项就是真实瓶颈。没有它只能靠
@@ -211,26 +236,53 @@ void Pipeline::infer_loop(FrameSource& src) {
       if (stop_ || !src.next(f)) break;
     }
     if (opt_.max_frames && f.index >= opt_.max_frames) break;
-    auto& blob = blob_ring_[cursor_ % blob_ring_.size()];
-    const int n = infer_frame(f, blob);
 
     Raw raw;
     raw.index = f.index;
-    raw.n     = n;
-    raw.blob  = n > 0 ? &blob : nullptr;
-    if (opt_.need_image) {
-      // 渲染路径才付这次整帧 D2H；同样只记事件，由消费者等
+    cudaEvent_t cur_copy_ev = nullptr;
+    if (opt_.need_image && (!opt_.need_frame || opt_.need_frame(f.index))) {
+      // 整帧回传走独立 copy_stream_，在推理开始前就排出去，让 DMA 拷贝与
+      // detect/pose 计算在硬件上并行，不再插在计算流中间拖慢下一帧 detect。
       SWIM_TIME(timers_, "8_frame_d2h");
       auto& fr = frame_ring_[cursor_ % frame_ring_.size()];
-      SWIM_CUDA(cudaMemcpyAsync(fr.host, f.data, frame_bytes_,
-                                cudaMemcpyDeviceToHost, stream_));
-      SWIM_CUDA(cudaEventRecord(fr.ready, stream_));
+      if (f.ready) SWIM_CUDA(cudaStreamWaitEvent(copy_stream_, f.ready, 0));
+      const int req_w = opt_.d2h_width ? opt_.d2h_width(f.index) : 0;
+      if (req_w > 0 && req_w < f.w) {
+        const int dw = req_w;
+        const int dh = std::max(1, f.h * dw / f.w);
+        const size_t bytes = size_t(dw) * dh * 3;
+        if (bytes > scaled_cap_) {
+          if (d_scaled_) cudaFree(d_scaled_);
+          d_scaled_ = dev_alloc<uint8_t>(bytes);
+          scaled_cap_ = bytes;
+        }
+        launch_downscale_bgr(f.data, f.w, f.h, d_scaled_, dw, dh, copy_stream_);
+        SWIM_CUDA(cudaMemcpyAsync(fr.host, d_scaled_, bytes,
+                                  cudaMemcpyDeviceToHost, copy_stream_));
+        raw.w = dw; raw.h = dh;
+      } else {
+        SWIM_CUDA(cudaMemcpyAsync(fr.host, f.data, frame_bytes_,
+                                  cudaMemcpyDeviceToHost, copy_stream_));
+        raw.w = f.w; raw.h = f.h;
+      }
+      SWIM_CUDA(cudaEventRecord(fr.ready, copy_stream_));
       raw.frame = &fr;
-      raw.w = f.w; raw.h = f.h;
+      cur_copy_ev = fr.ready;
     }
+
+    auto& blob = blob_ring_[cursor_ % blob_ring_.size()];
+    const int n = infer_frame(f, blob);
+    // 确认上一帧的独立 D2H 已落地（正常情况下早在 detect 期间就已结束，开销 ~0），
+    // 防止在途拷贝跨两帧以上与帧源环形缓冲复用冲突。
+    if (prev_copy_ev_) SWIM_CUDA(cudaEventSynchronize(prev_copy_ev_));
+    prev_copy_ev_ = cur_copy_ev;
+
+    raw.n     = n;
+    raw.blob  = n > 0 ? &blob : nullptr;
     ++cursor_;
     if (!chan_.push(std::move(raw))) break;
   }
+  if (prev_copy_ev_) SWIM_CUDA(cudaEventSynchronize(prev_copy_ev_));
   chan_.close();
 }
 
@@ -270,8 +322,11 @@ void Pipeline::post_loop(const Sink& sink) {
         p.strokes = metrics_.strokes(p.track_id);
         p.speed   = metrics_.speed(p.track_id);
       }
-      // live 场景定期清理离场 track，避免内存单调增长
-      if (raw.index % 300 == 0) metrics_.prune(raw.index, int64_t(fps_ * 10));
+      // live 场景定期清理离场 track，避免内存单调增长；门限须高于 track_max_lost，
+      // 否则仍在 ID 保留期内的 track 会被提前清空，恢复检出时划水次数归零。
+      if (raw.index % 300 == 0)
+        metrics_.prune(raw.index, std::max<int64_t>(int64_t(opt_.track_max_lost) + 1,
+                                                    int64_t(fps_ * 10)));
     }
     if (raw.frame) {
       SWIM_CUDA(cudaEventSynchronize(raw.frame->ready));

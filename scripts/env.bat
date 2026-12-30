@@ -2,21 +2,22 @@
 rem Shared preflight + source resolution for the C++ launchers.
 rem ASCII only on purpose: cmd.exe parses .bat with the system ANSI codepage.
 rem
-rem Called (not executed) by preview.bat / analyse.bat, so it must NOT use
-rem setlocal: PATH / EXE / MODE / INPUT / NAME / LABEL have to survive back into
-rem the caller.
+rem Called (not executed) by preview.bat / web.bat / analyse.bat, so it must NOT
+rem use setlocal: PATH / EXE / MODE / INPUT / NAME / LABEL have to survive back
+rem into the caller.
 rem
 rem   call "%~dp0env.bat" %*     (caller has already cd'd to the repo root)
 rem
-rem The two launchers differ ONLY in where results go (window vs files); the
-rem command line is identical, so it is parsed here once for both. Arg 1 is the
+rem The three launchers differ ONLY in where results go (window / browser / files);
+rem the command line is identical, so it is parsed here once for all. Arg 1 is the
 rem source when it does not start with "-"; everything else lands in ARGS and is
 rem passed through to the binary untouched.
 rem
 rem   (nothing) / canvas   the already-stitched panorama mp4   -> --input
 rem   6cam                 six raw camera clips, GPU stitch    -> --cam-dir
-rem   <file>               that panorama video                -> --input
+rem   <file>               that panorama video                 -> --input
 rem   <dir>                six raw camera clips in that dir    -> --cam-dir
+rem   <list.txt>           camera list (<cam>=<url> per line)  -> --cam-dir
 rem   <rtsp:// ...>        live panorama stream                -> --input
 rem
 rem On success it sets:
@@ -80,7 +81,10 @@ if /I "%ARG%"=="6cam"   set "ARG=%SWIM_CAM_DIR%"
 
 set "INPUT=%ARG%"
 set "MODE=--input"
-for %%I in ("%INPUT%") do set "NAME=%%~nI"
+for %%I in ("%INPUT%") do (
+  set "NAME=%%~nI"
+  set "EXT=%%~xI"
+)
 rem A directory means "six raw camera clips": stitch them on the GPU instead of
 rem reading an already-stitched panorama. Same pipeline downstream either way.
 if exist "%INPUT%\" goto :six
@@ -88,6 +92,10 @@ rem Substring test via pure batch expansion: calling find/where here would pick
 rem up the Unix tools when launched from a Git Bash shell.
 if not "%INPUT%"=="%INPUT://=%" goto :url
 if not exist "%INPUT%" goto :no_input
+rem A camera list file (<cam>=<url> per line) also goes to --cam-dir.
+if /I "%EXT%"==".txt"  goto :six_list
+if /I "%EXT%"==".list" goto :six_list
+if /I "%EXT%"==".conf" goto :six_list
 set "LABEL=canvas : %INPUT%"
 goto :ffmpeg
 
@@ -95,6 +103,12 @@ goto :ffmpeg
 set "MODE=--cam-dir"
 if not exist "cpp\models\stitch.lut" goto :no_lut
 set "LABEL=6cam   : %INPUT%  (NVDEC decode + GPU stitch, no intermediate file)"
+goto :ffmpeg
+
+:six_list
+set "MODE=--cam-dir"
+if not exist "cpp\models\stitch.lut" goto :no_lut
+set "LABEL=6cam   : %INPUT%  (camera list, NVDEC decode + GPU stitch)"
 goto :ffmpeg
 
 :url

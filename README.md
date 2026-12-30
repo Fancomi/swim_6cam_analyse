@@ -180,7 +180,7 @@ cpp/                             C++/CUDA 实时实现（Plan C），见 cpp/REA
   src/ include/swim/             实现与头文件（含六路 NVDEC 拼接 stitch.cu、看板 web.cpp）
   tools/export_onnx.py           weights/ -> ONNX（scripts/build.bat 会调）
   tools/build_stitch_lut.py      pool_mesh.json -> 逐像素拼接查找表（同上）
-  models/                        ONNX / TRT engine / stitch.lut（除 pose_meta.json 外不入库）
+  models/                        ONNX / TRT engine / stitch.lut（本地生成物，不入库）
 tests/test_core.py               纯逻辑单元测试（无需 GPU 和数据）
 docs/
   windows.md                     Windows 环境要求、脚本编码规则、踩过的坑

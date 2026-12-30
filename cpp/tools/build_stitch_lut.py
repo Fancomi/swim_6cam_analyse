@@ -180,16 +180,29 @@ def build(mesh_json, out_path, ppm, neg_v, neg_u, camera_ids, src_size):
         print(f"[lut] {camera_id:6s} bbox {w}x{h}@({x},{y})  覆盖 "
               f"{int((weight[sub] > 0).sum())} px  {(len(coord_bytes) + len(weight_bytes)) / 1e6:.1f} MB")
 
-    body = b"".join(records + blobs)
+    # 增量算 crc32 并流式写盘，避免把全部 ~105 MB blobs 拼成第二份整块 bytes
+    crc = 0
+    body_bytes = 0
+    for chunk in records:
+        crc = zlib.crc32(chunk, crc)
+        body_bytes += len(chunk)
+    for chunk in blobs:
+        crc = zlib.crc32(chunk, crc)
+        body_bytes += len(chunk)
     header = HEADER.pack(MAGIC, 1, HEADER.size, out_w, out_h,
                          src_size[0], src_size[1], len(meshes), CAMERA.size,
-                         zlib.crc32(body), b"\0" * 28)
+                         crc & 0xffffffff, b"\0" * 28)
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_bytes(header + body)
+    with out_path.open("wb") as f:
+        f.write(header)
+        for chunk in records:
+            f.write(chunk)
+        for chunk in blobs:
+            f.write(chunk)
 
     hole = int((covered == 0).sum())
-    print(f"[lut] {out_path}  {(len(header) + len(body)) / 1e6:.1f} MB  "
+    print(f"[lut] {out_path}  {(len(header) + body_bytes) / 1e6:.1f} MB  "
           f"记录 {total_px}（{total_px / (canvas.width * canvas.height):.3f} 条/像素）")
     print(f"[lut] 未覆盖像素 {hole}（{hole / (canvas.width * canvas.height) * 100:.4f}%）"
           f"  mesh sha256 {hashlib.sha256(source_bytes).hexdigest()[:12]}")

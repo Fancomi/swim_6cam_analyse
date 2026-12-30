@@ -1,7 +1,7 @@
 // 内嵌 HTTP 服务：把画布与分析结果推给浏览器（零第三方依赖，只用系统 socket）。
 //
 // 两路 MJPEG（multipart/x-mixed-replace）+ 一条 SSE：
-//   GET /               单页前端（编译期嵌入，源文件是 cpp/web/index.html）
+//   GET /               单页前端（编译期嵌入，源文件是 cpp/src/web_ui.cpp）
 //   GET /meta           画布尺寸、ppm、骨架边表、网格口径（一次性）
 //   GET /canvas.mjpg    全景画布流
 //   GET /follow.mjpg    选中运动员的跟随视角
@@ -17,10 +17,23 @@
 // （它跑在后处理线程上），慢客户端只会丢帧，不会把背压顶回流水线。
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
 
 namespace swim {
+
+/// 看板与运维回调：让 WebServer 保持与 Pipeline/AutoRecorder 解耦。
+struct WebCallbacks {
+  std::function<std::string()> service_json;     // GET  /api/service
+  std::function<void()>        request_stop;     // POST /api/service/stop (仅本机回环)
+  std::function<std::string()> record_json;      // GET  /api/record
+  std::function<void()>        record_start;     // POST /api/record/start
+  std::function<void()>        record_stop;      // POST /api/record/stop
+  std::function<void(bool)>    record_set_auto;  // POST /api/record/auto?on=0|1
+  std::function<bool()>        update_available; // 本机是否存在一键更新入口
+  std::function<bool()>        update_open;      // POST /api/update/open (仅本机回环)
+};
 
 struct WebOptions {
   /// 默认只绑回环：这个服务无认证无 TLS，绑 0.0.0.0 等于把实时泳池画面对同网段
@@ -33,13 +46,16 @@ struct WebOptions {
   int  follow_width = 1280;   // 个人跟随（窗宽约 1225 px，给足不缩放的余量）
   int  quality      = 75;     // JPEG 质量 1..100
   bool open_browser = true;
+  bool single_page  = true;   // 同一时刻仅允许一个网页连接（新页面认领时踢掉旧流）
+  std::string record_dir;     // 已录制会话目录（供看板回放读取，空则不开放回放）
 };
 
 /// HTTP 服务。构造即开始监听（失败抛异常），析构关闭并 join 所有线程。
 class WebServer {
  public:
   /// meta_json 是 /meta 的完整响应体（几何与绘制口径，运行期不变）。
-  WebServer(const WebOptions& opt, std::string meta_json);
+  WebServer(const WebOptions& opt, std::string meta_json,
+            WebCallbacks callbacks = {});
   ~WebServer();
   WebServer(const WebServer&) = delete;
   WebServer& operator=(const WebServer&) = delete;

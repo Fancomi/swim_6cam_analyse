@@ -65,7 +65,7 @@ class RTMPoseEstimator:
                 for r in results]
 
 
-def interpolate_keypoints(raw_seq):
+def interpolate_keypoints(raw_seq, kpt_thr=KPT_THR):
     """
     对每个目标的关键点时序按关键点逐个做线性插值，填补低置信度/丢失的点。
 
@@ -86,7 +86,7 @@ def interpolate_keypoints(raw_seq):
         scores = np.stack([s[2] for s in seq]).astype(float)
 
         for ki in range(kpts.shape[1]):
-            valid = scores[:, ki] >= KPT_THR
+            valid = scores[:, ki] >= kpt_thr
             if valid.sum() < 2:
                 continue
             # 待插值的帧：置信度不足，且落在首末可靠帧之间

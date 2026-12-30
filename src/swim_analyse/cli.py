@@ -89,7 +89,7 @@ def parse_args(argv=None):
                    choices=["freestyle", "backstroke", "butterfly", "breaststroke", "unknown"])
     g.add_argument("--signal", default="elbow_angle", choices=sorted(SIGNALS))
     g.add_argument("--kpt-thr", type=float, default=KPT_THR,
-                   help="单个关键点的置信度阈值（绘制骨架用）")
+                   help="单个关键点的置信度阈值（同时影响插值、划水信号与骨架绘制）")
     g.add_argument("--pose-score-thr", type=float, default=POSE_SCORE_THR,
                    help="Plan A 换相机门限：17 点平均置信度低于此值改用次清晰相机重推")
 
@@ -220,8 +220,9 @@ def main(argv=None):
     print(f"[Stage1/2] {len(all_boxes)} 帧有检测，{len(raw_seq)} 个 track 有关键点")
 
     # ── Stage3 划水 + 速度 ──────────────────────────────────────────────────
-    interp = interpolate_keypoints(raw_seq)
-    strokes = count_strokes(interp, fps, args.stroke_type, args.signal)
+    interp = interpolate_keypoints(raw_seq, kpt_thr=args.kpt_thr)
+    strokes = count_strokes(interp, fps, args.stroke_type, args.signal,
+                            kpt_thr=args.kpt_thr)
     cum_map = cumulative_counts(strokes, total)
     speed_samples, speed_map = compute_speed(all_boxes, fps, args.ppm, total)
 
@@ -285,12 +286,57 @@ def render(canvas_video, out_path, all_boxes, cum_map, meta, canvas_kpts=None,
     if proc is None:
         writer = cv2.VideoWriter(out_path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
 
+    import queue
+    import threading
+
     t0 = time.time()
+    # 读帧 / 画标注 / 写编码 三段并行，且用 memoryview 避免每帧 31.5 MB 的 tobytes 拷贝
+    read_q = queue.Queue(maxsize=2)
+    write_q = queue.Queue(maxsize=2)
+    stop_ev = threading.Event()
+    errors = []
+
+    def _reader():
+        try:
+            for fi in range(total):
+                if stop_ev.is_set():
+                    break
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                read_q.put((fi, frame))
+        except BaseException as exc:
+            errors.append(exc)
+            stop_ev.set()
+        finally:
+            read_q.put(None)
+
+    def _writer():
+        try:
+            while True:
+                item = write_q.get()
+                if item is None:
+                    break
+                if proc:
+                    proc.stdin.write(memoryview(item))
+                else:
+                    writer.write(item)
+        except BaseException as exc:
+            errors.append(exc)
+            stop_ev.set()
+
+    t_rd = threading.Thread(target=_reader, daemon=True)
+    t_wr = threading.Thread(target=_writer, daemon=True)
+    t_rd.start()
+    t_wr.start()
     try:
-        for fi in range(total):
-            ok, frame = cap.read()
-            if not ok:
+        while True:
+            item = read_q.get()
+            if item is None:
                 break
+            if stop_ev.is_set():
+                break
+            fi, frame = item
             for tid, x1, y1, x2, y2, _c in all_boxes.get(fi, []):
                 color = id_color(tid)
                 cv2.rectangle(frame, (int(x1), int(y1)), (int(x2), int(y2)), color, 2)
@@ -303,19 +349,35 @@ def render(canvas_video, out_path, all_boxes, cum_map, meta, canvas_kpts=None,
                     entry = canvas_kpts.get(tid, {}).get(fi)
                     if entry is not None:
                         draw_skeleton(frame, *entry, thr=kpt_thr)
-            if proc:
-                proc.stdin.write(frame.tobytes())
-            else:
-                writer.write(frame)
+            write_q.put(frame)
             if (fi + 1) % 500 == 0:
                 print(f"[Stage4] {fi+1}/{total} 已耗时 {time.time()-t0:.0f}s", flush=True)
     finally:
+        stop_ev.set()
+        while t_wr.is_alive():
+            try:
+                write_q.put(None, timeout=0.05)
+                break
+            except queue.Full:
+                try:
+                    write_q.get_nowait()
+                except queue.Empty:
+                    pass
+        t_wr.join()
+        # 若提前出错停止，排空 read_q 以免 reader 阻塞在 put()
+        while t_rd.is_alive():
+            try:
+                read_q.get_nowait()
+            except queue.Empty:
+                t_rd.join(timeout=0.05)
         cap.release()
         if proc:
             proc.stdin.close()
             proc.wait()
         else:
             writer.release()
+    if errors:
+        raise errors[0]
     print(f"[Stage4] 完成 耗时 {time.time()-t0:.0f}s -> {out_path}")
 
 

@@ -19,7 +19,7 @@
 
 namespace swim {
 
-// ── 常量（与 cpp/models/pose_meta.json 及训练配置一致）─────────────────────
+// ── 常量（与训练配置一致；启动时还会与 TRT engine 的真实张量形状核对）──────
 constexpr int   kNumKpts     = 17;      // COCO17
 constexpr int   kPoseW       = 192;     // RTMPose 输入宽
 constexpr int   kPoseH       = 256;     // RTMPose 输入高
@@ -71,11 +71,14 @@ constexpr int    kNumLanes    = 8;
 
 /// 显存中的一帧画布（BGR uint8，packed HWC）。所有权由 FrameSource 持有。
 struct GpuFrame {
-  uint8_t* data   = nullptr;   // device 指针，尺寸 w*h*3
-  int      w      = 0;
-  int      h      = 0;
-  int64_t  index  = -1;        // 帧号（live 流下为递增序号）
-  bool     valid() const { return data && w > 0 && h > 0; }
+  uint8_t*    data   = nullptr;   // device 指针，尺寸 w*h*3
+  int         w      = 0;
+  int         h      = 0;
+  int64_t     index  = -1;        // 帧号（live 流下为递增序号）
+  /// 可选的生产完成事件：非空时下游用 cudaStreamWaitEvent 在 GPU 侧流间同步，
+  /// 无需在 CPU 上 cudaEventSynchronize 死等。
+  cudaEvent_t ready  = nullptr;
+  bool        valid() const { return data && w > 0 && h > 0; }
 };
 
 /// 一个检测框 + 其关键点。坐标均为画布像素。
@@ -147,6 +150,14 @@ class ScopedTimer {
 inline double now_ms() {
   using namespace std::chrono;
   return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+}
+
+/// uri 是网络流吗（frame_source 与 stitch_source 共用，决定超时/重连/丢帧策略）。
+inline bool is_stream(const std::string& uri) {
+  for (const char* p : {"rtsp://", "rtsps://", "rtmp://", "http://", "https://",
+                        "udp://", "srt://"})
+    if (uri.rfind(p, 0) == 0) return true;
+  return false;
 }
 
 }  // namespace swim

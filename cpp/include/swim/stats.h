@@ -20,8 +20,10 @@ namespace swim {
 class StatsBoard {
  public:
   /// canvas_w/h 为画布像素尺寸，ppm 为每米像素数，fps 为时间轴帧率，
-  /// kpt_thr 供前端按同一门限决定画哪些关键点。
-  StatsBoard(int canvas_w, int canvas_h, float ppm, double fps, float kpt_thr);
+  /// kpt_thr 供前端按同一门限决定画哪些关键点。live=true（无结尾的直播流且
+  /// 不写 --json）时定期回收久离场的历史 track，避免 7x24 运行内存单调增长。
+  StatsBoard(int canvas_w, int canvas_h, float ppm, double fps, float kpt_thr,
+             bool live = false);
 
   /// 喂入一帧（在后处理线程调用，与 json()/follow_rect() 同线程）。
   /// elapsed_sec 是进程已运行秒数，用于实时吞吐显示；sel 是前端选中的 track
@@ -46,7 +48,7 @@ class StatsBoard {
   // ── 收尾汇总（口径与改造前逐字节一致）──────────────────────────────────
   int64_t persons() const { return persons_; }    ///< 累计人次（只计真检出）
   int64_t ghosts()  const { return ghosts_; }     ///< 累计 ghost 占位框
-  size_t  tracks()  const { return sum_.size(); }
+  size_t  tracks()  const { return sum_.size() + pruned_tracks_; }
   int     now_real() const { return now_real_; }  ///< 本帧真检出人数（--show-fps 用）
   int     total_strokes() const;
   /// 写 --json：{"<tid>": {"strokes": N, "speed": F|null}}，按 tid 升序。
@@ -95,6 +97,9 @@ class StatsBoard {
   int    cw_, ch_;
   float  ppm_, kpt_thr_;
   double fps_;
+  bool   live_ = false;
+  size_t pruned_tracks_  = 0;
+  int    pruned_strokes_ = 0;
 
   std::map<int, Track> sum_;           ///< track -> 累计（有序，收尾输出稳定）
   /// 每条道的占位表（下标 0 = 池岸）：`occ_[lane][slot-1] = track id`，-1 = 空号。

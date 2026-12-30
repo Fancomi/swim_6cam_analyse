@@ -88,9 +88,9 @@ PowerShell 5.1 随系统装，`Get-FileHash -Algorithm MD5` / `Copy-Item`（会�
 **全能包 = 目标机零安装**，只要 NVIDIA 驱动 ≥ 550：exe + 运行期 DLL + `cudart64_12.dll` +
 四个 VC 运行库 + `ffmpeg`/`ffprobe`（462 MB）+ 预烘 engine + **ONNX 与
 `nvinfer_builder_resource`（合 1.8 GB）** + `stitch.lut` + `cameras.txt` 模板 +
-`README.txt`（UTF-8 带 BOM）+ 两个入口 `run_1cam.bat`（单相机联调，`--input`）/
-`run_6cam.bat`（六路上线，`--cam-dir`，改 `cameras.txt` 的 IP 即可）。
-两个入口都**默认带 `--rot180`**（机位倒挂），现场追加 `--no-rot180` 转回正向 ——
+`README.txt`（UTF-8 带 BOM）+ 三个入口 `run_1cam.bat`（单相机联调，`--input`）/
+`run_6cam.bat`（六路窗口预览，`--cam-dir`）/ `run_6cam_web.bat`（六路浏览器看板，`--cam-dir`），改 `cameras.txt` 的 IP 即可。
+三个入口都**默认带 `--rot180`**（机位倒挂），现场追加 `--no-rot180` 转回正向 ——
 旋转在帧源里就地完成、零额外开销，口径见 `cpp/README.md`「画面定向」。
 入口自己 `set "PATH=%~dp0;%PATH%"`，所以自带的 ffmpeg 一定被用上（回退 OpenCV/MSMF
 是 5.7 fps vs 77.7，且帧率报成 30.00 而真值 59.94）。
@@ -104,8 +104,8 @@ CUDA kernel 只能靠编进 exe 的 cubin**（`kernels.cu` / `stitch.cu`），ON
 交付包的 `README.txt`。TRT 侧不必担心：`nvinfer_10.dll` 自带 sm_100/103/120 的 cubin。
 缺档不会报错，只是退化成驱动 JIT 那份 PTX —— 首次启动多等几十秒，没验证过。
 
-**增量包 = 基础件（每次必带）+ 变了的大件**。基础件是 exe 与三个生成文本
-（两个入口 + `README.txt`），合 0.5 MB —— 改代码只动这几个，不值得为省这点体积去赌
+**增量包 = 基础件（每次必带）+ 变了的大件**。基础件是 exe 与四个生成文本
+（三个入口 + `README.txt`），合 0.5 MB —— 改代码只动这几个，不值得为省这点体积去赌
 「检测对不对」，所以一律带上、不做判断。大件（DLL / ffmpeg / engine / ONNX /
 `stitch.lut`）按 `dist/<名>.manifest` 比 md5，真变了才进包，并打印一行提示
 「建议改打全能包」。
@@ -128,9 +128,9 @@ engine 在包里统一改成**裸名**（`models/detect.engine`）：目标机�
 （ONNX 的 mtime 变了），裸名才是它能认的那条路。`trt_engine.cpp` 按
 **身份戳名 → 裸名 → 现烘** 三级找 engine，裸名那份不可用时有 ONNX 就现烘、没有就报错。
 
-`scripts/env.bat` 是两个 `.bat` 共用的**命令行解析 + 源解析 + 前置检查**（定位
+`scripts/env.bat` 是三个 `.bat` 共用的**命令行解析 + 源解析 + 前置检查**（定位
 TensorRT、检查 exe/onnx/lut/ffmpeg），设好 `MODE`/`INPUT`/`ARGS`/`NAME`/`LABEL`/`EXE`
-回给调用方，不单独运行。两个 launcher 因此各只剩十几行，差异只有「窗口 vs 文件」。
+回给调用方，不单独运行。三个 launcher 因此各只剩十几行，差异只有「窗口 / 浏览器 / 文件」。
 **所有脚本都自己 `cd` 到仓库根**（`.bat` 用 `%~dp0..`，`.sh` 用 `BASH_SOURCE/..`），
 所以从任何目录双击或调用都一样，脚本内部的相对路径一律以根为基准。
 C++ 侧没有 shell 入口，Linux 上直接调 `cpp/build/swim_analyse`（`cpp/README.md` 有命令）。
@@ -193,7 +193,7 @@ exe 当成相对路径，静默写不出来还不报错。
 | `src/swim_analyse/` | Python 参考链路的库代码，唯一入口是 `cli.py` 的 `main()` |
 | `cpp/src` `cpp/include/swim` | C++ 实现与其头文件 |
 | `cpp/tools/` | 服务 C++ 链路的一次性 Python 工具（`export_onnx.py`、`build_stitch_lut.py`） |
-| `cpp/models/` | ONNX、TRT engine、拼接查找表（除 `pose_meta.json` 外都不入库） |
+| `cpp/models/` | ONNX、TRT engine、拼接查找表（均为本地生成物，不入库） |
 | `configs/` | 模型推理配置与泳池 mesh 标定 |
 | `tests/` | pytest，纯逻辑、无需 GPU 与数据 |
 | `docs/` | 环境与推导类文档；性能数字归属见下面『文档归属』 |
@@ -250,7 +250,7 @@ Stage1/2 的结果落 `output_dir/cache.pkl`，键由 `_KEY_ARGS` + 输入视频
 1. **算法常量**：`cpp/src/metrics.cpp` 顶部的常量是**手抄** `src/swim_analyse/metrics.py`
    的（`MEDIAN_WINDOW`/`SG_WINDOW`/`MIN_STROKE_INTERVAL`/`ADAPTIVE_WINDOW`/
    `ADAPTIVE_PROMINENCE_RATIO`/`HYSTERESIS_RATIO`/`ZC_MIN_INTERVAL`/
-   `SPEED_SAMPLE_DT`/`SPEED_WINDOW_SEC`）。改任一侧必须同步，否则两边结果静默分叉。
+   `DIR_MIN_DISP_PX`/`SPEED_SAMPLE_DT`/`SPEED_WINDOW_SEC`）。改任一侧必须同步，否则两边结果静默分叉。
 2. **缓存键**：`cli.py` 的 `_KEY_ARGS` 必须登记**任何影响 Stage1/2 的新参数**。
    漏登记的后果是 `cache.pkl` 静默返回旧结果 —— 不报错，只是数字不对。
 3. **CLI 参数命名**：Python 与 C++ 的同义参数保持同名（`--conf`/`--kpt-thr`/
@@ -263,7 +263,7 @@ Stage1/2 的结果落 `output_dir/cache.pkl`，键由 `_KEY_ARGS` + 输入视频
    `LutHeader`/`LutLane`。改一侧必须改另一侧 —— C++ 侧有 `static_assert(72/48)`
    会在编译期挡住尺寸不一致，但**字段顺序变了编译器发现不了**，表现为画布错乱。
    改了 `configs/pool_mesh.json` 或 `--ppm` 也要重跑该脚本（`scripts/build.bat` 会调）。
-6. **默认数据集**：`scripts/run.sh` 与两个 `.bat`（省略参数时）默认都指向
+6. **默认数据集**：`scripts/run.sh` 与三个 `.bat`（省略参数时）默认都指向
    `data/20260730/merged_3000f.mp4`，这样两条线的数字可直接比。六路现拼的默认目录是
    `env.bat` 的 `SWIM_CAM_DIR`。**Plan A 例外**，它需要六路原相机视频，只有 `data/20260629/` 有
    （该目录未随包分发，本机没有 → Plan A 本机跑不了）。
@@ -286,10 +286,10 @@ bash scripts/test.sh --baseline # 数字没变吗：四种组合各 3000 帧核�
 
 | 组合 | 人次 | track | 划水 |
 | --- | --- | --- | --- |
-| 画布 `--input` | 24107 | 63 | 875 |
-| 画布 `--rot180` | 24233 | 90 | 859 |
-| 六路 `--cam-dir` | 25078 | 91 | 883 |
-| 六路 `--rot180` | 25578 | 119 | 883 |
+| 画布 `--input` | 42795 | 43 | 1218 |
+| 画布 `--rot180` | 42618 | 49 | 1189 |
+| 六路 `--cam-dir` | 42880 | 55 | 1231 |
+| 六路 `--rot180` | 42745 | 72 | 1213 |
 
 口径：RTX 4080 Laptop、`data/20260730/merged_3000f.mp4` 与 `20260730-4k-raw`、
 默认参数。耗时随机器负载抖（画布实测 13.5~19.6 ms/帧），**不作为判据**。
@@ -326,8 +326,8 @@ bash scripts/test.sh --baseline
 | 口径 | 典型数字 |
 | --- | --- |
 | Plan A / `data/20260629` / H800 | 19.3 人每帧、81 track、3000 帧约 21.5 分钟 |
-| Plan C(C++) / `data/20260730` 画布 / RTX 4080 Laptop | 8.0 人每帧、63 track、875 次划水、65–78 fps |
-| Plan C(C++) / `20260730-4k-raw` 六路现拼 / RTX 4080 Laptop | 91 track、883 次划水、38 fps |
+| Plan C(C++) / `data/20260730` 画布 / RTX 4080 Laptop | 14.3 人每帧、43 track、1218 次划水（1280×544 矩形检测 ~12ms） |
+| Plan C(C++) / `20260730-4k-raw` 六路现拼 / RTX 4080 Laptop | 14.3 人每帧、55 track、1231 次划水、~28–29 fps（六路 4K NVDEC 现拼 + 1280×544 矩形检测） |
 | Plan C(C++) / `data/20260730` / H800 | 12.4 ms 每帧（80 fps） |
 
 两个数据集的人数密度差一倍以上，跨口径比较毫无意义。

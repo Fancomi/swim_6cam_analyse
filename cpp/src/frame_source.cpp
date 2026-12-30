@@ -46,7 +46,6 @@ class PrefetchSource : public FrameSource {
   bool next(GpuFrame& out) override {
     if (!prefetch_) {
       if (!fill(out)) return false;
-      wait_ready(out);
       return true;
     }
     std::unique_lock<std::mutex> lk(mu_);
@@ -63,8 +62,6 @@ class PrefetchSource : public FrameSource {
     out = queue_.front();
     queue_.pop();
     cv_full_.notify_one();
-    lk.unlock();                      // H2D 的等待不该占着锁
-    wait_ready(out);
     return true;
   }
 
@@ -139,24 +136,22 @@ class PrefetchSource : public FrameSource {
     }
     out.data = static_cast<uint8_t*>(dev_[slot]);
     out.w = w_; out.h = h_; out.index = idx_++;
+    out.ready = ev_[slot];
     SWIM_CUDA(cudaMemcpyAsync(out.data, pin_[slot], bytes_,
                               cudaMemcpyHostToDevice, stream_));
     SWIM_CUDA(cudaEventRecord(ev_[slot], stream_));
     return true;
   }
 
-  /// 消费侧等这一帧的 H2D 落地（下游在别的 stream 上用它）。
-  void wait_ready(const GpuFrame& f) {
-    SWIM_CUDA(cudaEventSynchronize(ev_[size_t(f.index % ring_n_)]));
-  }
-
   void decode_loop() try {
     GpuFrame f;
+    // 预留 1 格给上游异步 pose/D2H 收尾，避免覆写上一帧仍在显存中被读的槽位
+    const int q_cap = std::max(1, ring_n_ - 2);
     for (;;) {
       {   // 队列满则等消费者取走，形成背压（不会无限预取吃内存）
         std::unique_lock<std::mutex> lk(mu_);
-        cv_full_.wait(lk, [this] {
-          return int(queue_.size()) < ring_n_ - 1 || stop_;
+        cv_full_.wait(lk, [this, q_cap] {
+          return int(queue_.size()) < q_cap || stop_;
         });
         if (stop_) break;
       }
@@ -198,21 +193,16 @@ class PrefetchSource : public FrameSource {
   std::exception_ptr      err_;
 };
 
-/// uri 是网络流吗（决定要不要给 ffmpeg/ffprobe 下 rtsp/超时那组选项）。
-bool is_stream(const std::string& uri) {
-  for (const char* p : {"rtsp://", "rtsps://", "rtmp://", "http://", "https://",
-                        "udp://", "srt://"})
-    if (uri.rfind(p, 0) == 0) return true;
-  return false;
-}
-
 /// 网络流要额外给 ffmpeg/ffprobe 的选项（放在 -i 之前才生效）。
 ///   rtsp_transport tcp   默认的 UDP 在 4K 码率下丢包会花屏（满屏
-///                        "error while decoding MB"），实测必须换 TCP
-///   timeout              socket IO 超时（微秒），连不上时不要无限期卡住
+///                        "error while decoding MB"），仅 RTSP/RTSPS 有效
+///   timeout / rw_timeout socket IO 超时（微秒），连不上时不要无限期卡住
 /// 离线文件不需要任何选项，多给也无害但没必要。
 std::string stream_opts(const std::string& uri) {
-  return is_stream(uri) ? "-rtsp_transport tcp -timeout 5000000 " : "";
+  if (!is_stream(uri)) return "";
+  if (uri.rfind("rtsp://", 0) == 0 || uri.rfind("rtsps://", 0) == 0)
+    return "-rtsp_transport tcp -timeout 5000000 ";
+  return "-rw_timeout 5000000 ";
 }
 
 /// ffprobe 探到的流信息。ok=false 表示不可用（ffprobe 缺失/字段缺失/尺寸非法），

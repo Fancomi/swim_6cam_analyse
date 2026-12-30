@@ -628,14 +628,14 @@ p_i=0.2\cdot\Big(\max_{j\in\mathcal{W}_i} g_j-\min_{j\in\mathcal{W}_i} g_j\Big)
 </div>
 
 <h4>左右合并与累计</h4>
-<p>自由泳/仰泳左右手交替，各自计数后取较小值（抗单侧漏检）：</p>
+<p>自由泳/仰泳左右手交替，左右各自计数后相加（左手一次、右手一次各算一次划水）：</p>
 \[
-N=\min\!\big(|\mathcal{E}_L|,\;|\mathcal{E}_R|\big)
+N=|\mathcal{E}_L|+|\mathcal{E}_R|
 \qquad\quad
-\mathrm{cum}(t)=\min_{\text{side}}\;\big|\{e\in\mathcal{E}_{\text{side}}: e\le t\}\big|
+\mathrm{cum}(t)=\sum_{\text{side}}\;\big|\{e\in\mathcal{E}_{\text{side}}: e\le t\}\big|
 \]
 <p>
-其余泳姿双臂同步，左右信号先取均值再统一计数（单序列，\(\min\) 退化为其本身）。
+其余泳姿双臂同步，左右信号先取均值再统一计数（单序列，一次摆动算一次）。
 </p>
 </div>
 

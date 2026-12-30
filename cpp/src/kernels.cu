@@ -51,14 +51,14 @@ __device__ inline void sample_rgb(const uint8_t* src, int w, int h,
 }
 
 __global__ void k_preprocess(const uint8_t* src, int sw, int sh,
-                             __half* dst, int size, Letterbox lb) {
+                             __half* dst, int dst_w, int dst_h, Letterbox lb) {
+  const int plane = dst_w * dst_h;
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= size * size) return;
-  const int x = i % size, y = i / size;
+  if (i >= plane) return;
+  const int x = i % dst_w, y = i / dst_w;
   float rgb[3];
   sample_rgb(src, sw, sh, lb.to_src_x(x + 0.5f) - 0.5f,
              lb.to_src_y(y + 0.5f) - 0.5f, 114.f, rgb);
-  const int plane = size * size;
 #pragma unroll
   for (int c = 0; c < 3; ++c)
     dst[c * plane + i] = __float2half(rgb[c] * (1.f / 255.f));
@@ -180,23 +180,57 @@ __device__ inline bool det_pass(const float* det, int i, float thr) {
 __global__ void k_filter_boxes(const float* det, int max_det, float thr,
                                Letterbox lb, int sw, int sh, int max_keep,
                                float* boxes, float* conf, int* count) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  // 单 block 共享内存前缀和：消除 O(max_det^2) 全局内存读，且严格保持原顺序。
+  extern __shared__ uint8_t s_pass[];
+  const int i = threadIdx.x;
+  const bool pass = i < max_det ? det_pass(det, i, thr) : false;
+  if (i < max_det) s_pass[i] = pass ? 1 : 0;
+  __syncthreads();
   if (i >= max_det) return;
-  const float* d = det + i * 6;               // x1,y1,x2,y2,conf,cls
-  const bool pass = det_pass(det, i, thr);
 
   int k = 0;
-  for (int j = 0; j < i; ++j) if (det_pass(det, j, thr)) ++k;
+  for (int j = 0; j < i; ++j) k += s_pass[j];
   // 末尾线程统一写总数并按预留量夹紧：下游只会看到 <= max_keep，无需再 clamp
   if (i == max_det - 1) *count = min(k + (pass ? 1 : 0), max_keep);
 
   if (!pass || k >= max_keep) return;         // 超出预留则丢弃（保持显存恒定）
+  const float* d = det + i * 6;               // x1,y1,x2,y2,conf,cls
   float* b = boxes + k * 4;
   b[0] = fmaxf(0.f, fminf(lb.to_src_x(d[0]), sw - 1.f));
   b[1] = fmaxf(0.f, fminf(lb.to_src_y(d[1]), sh - 1.f));
   b[2] = fmaxf(0.f, fminf(lb.to_src_x(d[2]), sw - 1.f));
   b[3] = fmaxf(0.f, fminf(lb.to_src_y(d[3]), sh - 1.f));
   conf[k] = d[4];
+}
+
+__global__ void k_downscale_bgr(const uint8_t* __restrict__ src, int sw, int sh,
+                                uint8_t* __restrict__ dst, int dw, int dh) {
+  const int x = blockIdx.x * blockDim.x + threadIdx.x;
+  const int y = blockIdx.y * blockDim.y + threadIdx.y;
+  if (x >= dw || y >= dh) return;
+
+  const int x0 = (x * sw) / dw;
+  const int x1 = min(sw, max(x0 + 1, ((x + 1) * sw + dw - 1) / dw));
+  const int y0 = (y * sh) / dh;
+  const int y1 = min(sh, max(y0 + 1, ((y + 1) * sh + dh - 1) / dh));
+
+  uint32_t b = 0, g = 0, r = 0;
+  uint32_t cnt = 0;
+  for (int sy = y0; sy < y1; ++sy) {
+    const uint8_t* row = src + size_t(sy) * sw * 3;
+    for (int sx = x0; sx < x1; ++sx) {
+      const uint8_t* p = row + sx * 3;
+      b += __ldg(p);
+      g += __ldg(p + 1);
+      r += __ldg(p + 2);
+      ++cnt;
+    }
+  }
+  uint8_t* out = dst + (size_t(y) * dw + x) * 3;
+  const uint32_t half = cnt >> 1;
+  out[0] = static_cast<uint8_t>((b + half) / cnt);
+  out[1] = static_cast<uint8_t>((g + half) / cnt);
+  out[2] = static_cast<uint8_t>((r + half) / cnt);
 }
 
 /// 包含率去重 + 就地压缩。单线程：n<=cap<=40，O(n²) 仅约 1600 次比较，
@@ -246,9 +280,10 @@ __global__ void k_dedup_boxes(float* boxes, float* conf, int* count, int cap,
 }  // namespace
 
 void launch_preprocess(const uint8_t* src, int sw, int sh, __half* dst,
-                       int size, Letterbox lb, cudaStream_t s) {
-  const int n = size * size;
-  k_preprocess<<<grid(n), kBlock, 0, s>>>(src, sw, sh, dst, size, lb);
+                       int dst_w, int dst_h, Letterbox lb, cudaStream_t s) {
+  KCHECK(dst_w > 0 && dst_h > 0, "preprocess: invalid target size");
+  const int n = dst_w * dst_h;
+  k_preprocess<<<grid(n), kBlock, 0, s>>>(src, sw, sh, dst, dst_w, dst_h, lb);
   KLAUNCHED("k_preprocess");
 }
 
@@ -275,9 +310,11 @@ void launch_simcc_decode(const float* sx, const float* sy, int n, int K,
 void launch_filter_boxes(const float* det, int max_det, float thr, Letterbox lb,
                          int sw, int sh, int max_keep, float* boxes,
                          float* conf, int* count, cudaStream_t s) {
-  KCHECK(max_det > 0 && max_keep > 0, "filter_boxes: max_det/max_keep must be positive");
-  k_filter_boxes<<<grid(max_det), kBlock, 0, s>>>(det, max_det, thr, lb, sw, sh,
-                                                  max_keep, boxes, conf, count);
+  KCHECK(max_det > 0 && max_det <= 1024 && max_keep > 0,
+         "filter_boxes: invalid max_det/max_keep");
+  const int threads = ((max_det + 31) / 32) * 32;
+  k_filter_boxes<<<1, threads, size_t(max_det), s>>>(
+      det, max_det, thr, lb, sw, sh, max_keep, boxes, conf, count);
   KLAUNCHED("k_filter_boxes");
 }
 
@@ -286,6 +323,18 @@ void launch_dedup_boxes(float* boxes, float* conf, int* count, int cap,
   KCHECK(cap > 0 && cap <= kMaxPersons, "dedup_boxes: cap must be within 1..kMaxPersons");
   k_dedup_boxes<<<1, 1, 0, s>>>(boxes, conf, count, cap, thresh);
   KLAUNCHED("k_dedup_boxes");
+}
+
+void launch_downscale_bgr(const uint8_t* src, int src_w, int src_h,
+                          uint8_t* dst, int dst_w, int dst_h,
+                          cudaStream_t s) {
+  KCHECK(src_w > 0 && src_h > 0 && dst_w > 0 && dst_h > 0,
+         "downscale_bgr: dimensions must be positive");
+  const dim3 block(16, 16);
+  const dim3 grid((dst_w + block.x - 1) / block.x,
+                  (dst_h + block.y - 1) / block.y);
+  k_downscale_bgr<<<grid, block, 0, s>>>(src, src_w, src_h, dst, dst_w, dst_h);
+  KLAUNCHED("k_downscale_bgr");
 }
 
 }  // namespace swim

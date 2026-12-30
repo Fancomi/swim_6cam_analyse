@@ -39,9 +39,11 @@ manifest 只在**第一次**全能包时写，之后要用 dist.bat rebase 才�
 [CmdletBinding()]
 param(
   [switch]$Inc,
+  [switch]$Light,
   [switch]$Rebase,
   [switch]$Zip,
-  [string]$Out
+  [string]$Out,
+  [string]$OtaCompatDepsSha
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -94,10 +96,12 @@ $vcrt = Find-First @cand
 if (-not $vcrt) { Die '找不到 VC 运行库 msvcp140.dll（用 SWIM_VCRT= 指定 Microsoft.VC143.CRT 目录）' }
 $VcrtDir = Split-Path -Parent $vcrt
 
-# ffmpeg/ffprobe：winget 装的是软链接，Copy-Item 会跟过去取到真身（231 MB×2）
-$Ffmpeg  = (Get-Command ffmpeg.exe  -EA SilentlyContinue).Source
-$Ffprobe = (Get-Command ffprobe.exe -EA SilentlyContinue).Source
-if (-not $Ffmpeg)  { Die 'PATH 里没有 ffmpeg（winget install Gyan.FFmpeg）' }
+# ffmpeg/ffprobe：支持 SWIM_FFMPEG_BIN 指定，否则从 PATH 查找（winget 软链接 Copy-Item 会取真身）
+$Ffmpeg = if ($env:SWIM_FFMPEG_BIN) { Find-First (Join-Path $env:SWIM_FFMPEG_BIN 'ffmpeg.exe') } else { $null }
+if (-not $Ffmpeg) { $cmdFf = Get-Command ffmpeg.exe -EA SilentlyContinue; if ($cmdFf) { $Ffmpeg = $cmdFf.Source } }
+$Ffprobe = if ($env:SWIM_FFMPEG_BIN) { Find-First (Join-Path $env:SWIM_FFMPEG_BIN 'ffprobe.exe') } else { $null }
+if (-not $Ffprobe) { $cmdFp = Get-Command ffprobe.exe -EA SilentlyContinue; if ($cmdFp) { $Ffprobe = $cmdFp.Source } }
+if (-not $Ffmpeg)  { Die 'PATH 里没有 ffmpeg（可设 SWIM_FFMPEG_BIN= 或 winget install Gyan.FFmpeg）' }
 if (-not $Ffprobe) { Die 'PATH 里没有 ffprobe（同上）' }
 
 if (-not (Test-Path -LiteralPath (Join-Path $Bin 'swim_analyse.exe'))) {
@@ -152,15 +156,34 @@ function Get-Engine ($what) {   # detect|pose -> 最新那份的完整路径
 # Base=$true 的是「基础件」：改代码就会变、又小（合起来 0.5 MB），增量包一律带上
 # 不做 md5 判断 —— 判断本身才是风险源（基准偏了就静默漏更新），省的体积不值当。
 # 其余是「大件」，按 manifest 比 md5，真变了才进包。
-$Plan = New-Object Collections.ArrayList   # 每项：@{ Md5; Rel; Src; Base }
+$Plan = New-Object Collections.ArrayList   # 每项：@{ Md5; Sha256; Rel; Src; Base }
 function Get-Md5 ($p) { (Get-FileHash -LiteralPath $p -Algorithm MD5).Hash.ToLower() }
+function Get-Sha256 ($p) { (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLower() }
 function Add-File ($src, $rel, [switch]$Base) {   # $rel 省略则取源的文件名
   if (-not $rel) { $rel = Split-Path -Leaf $src }
   if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { Die "清单里的文件不存在: $src" }
-  $Plan.Add(@{ Md5 = (Get-Md5 $src); Rel = $rel; Src = $src; Base = [bool]$Base }) | Out-Null
+  $Plan.Add(@{ Md5 = (Get-Md5 $src); Sha256 = (Get-Sha256 $src); Rel = $rel; Src = $src; Base = [bool]$Base }) | Out-Null
 }
 
 Add-File (Join-Path $Bin 'swim_analyse.exe') -Base
+$CosExe = Join-Path $Bin 'swim_cos.exe'
+if (Test-Path -LiteralPath $CosExe) {
+  Add-File $CosExe -Base
+} else {
+  Say '提示：未找到 swim_cos.exe（运行 cpp\tools\build_cos.py 编译后即可带入自动上传与在线更新）'
+}
+foreach ($opFile in @(
+  @('scripts\live_schedule.bat',    'live_schedule.bat'),
+  @('scripts\update_online.bat',    'update_online.bat'),
+  @('scripts\live_schedule.ps1',    'scripts\live_schedule.ps1'),
+  @('scripts\update_light.ps1',     'scripts\update_light.ps1'),
+  @('scripts\update_ui.ps1',        'scripts\update_ui.ps1'),
+  @('scripts\run_managed.ps1',      'scripts\run_managed.ps1'),
+  @('scripts\_managed_browser.ps1', 'scripts\_managed_browser.ps1')
+)) {
+  $srcOp = Join-Path $Root $opFile[0]
+  if (Test-Path -LiteralPath $srcOp) { Add-File $srcOp $opFile[1] -Base }
+}
 Get-ChildItem -Path (Join-Path $Bin '*.dll') | ForEach-Object { Add-File $_.FullName }
 foreach ($d in 'nvinfer_10.dll', 'nvonnxparser_10.dll') {
   $p = Join-Path $TrtLib $d
@@ -173,11 +196,21 @@ foreach ($d in 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'concrt
 }
 Add-File $Ffmpeg  'ffmpeg.exe'
 Add-File $Ffprobe 'ffprobe.exe'
+# 若选中的 ffmpeg 为 shared 构建（如 third_party\ffmpeg\bin），需一并带上同目录的
+# avdevice/avfilter/swscale 等运行期 DLL，避免交付包内 ffmpeg 报 -1073741515 缺库。
+$FfDir = Split-Path -Parent $Ffmpeg
+$HaveNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($pItem in $Plan) { [void]$HaveNames.Add($pItem.Rel) }
+Get-ChildItem -LiteralPath $FfDir -Filter '*.dll' -File -EA SilentlyContinue | ForEach-Object {
+  if (-not $HaveNames.Contains($_.Name)) {
+    Add-File $_.FullName
+    [void]$HaveNames.Add($_.Name)
+  }
+}
 $DetectEngine = Get-Engine detect
 Add-File $DetectEngine 'models\detect.engine'
 Add-File (Get-Engine pose) 'models\pose.engine'
 Add-File (Join-Path $Root 'cpp\models\stitch.lut')     'models\stitch.lut'
-Add-File (Join-Path $Root 'cpp\models\pose_meta.json') 'models\pose_meta.json'
 
 # ONNX + 构建资源：让目标机在架构不符时能自己现烘 engine（见文件头的理由）
 if ($Lean) {
@@ -231,11 +264,22 @@ cam5=rtsp://192.168.3.105/live_stream
 cam6=rtsp://192.168.3.106/live_stream
 '@ $true
 
+Write-Gen schedule.json @'
+{
+  "start": "07:00",
+  "restart": "13:00",
+  "stop": "22:00",
+  "port": 8080,
+  "bind": "127.0.0.1",
+  "open_browser": true
+}
+'@ $false
+
 # 三个入口只差四处：源的默认值、必需的模型文件、传 --input 还是 --cam-dir、
 # 结果去哪（预览窗口 / 浏览器看板）。所以共同骨架（cd、绝对路径调 exe、shift
 # 循环解析参数、退出码提示）由这里拼，差异靠参数传进去 —— 每份 .bat 各自完整
 # 可读，但骨架只维护一份。
-function Write-Launcher ($name, $head, $default, $need, $flag, $sink, $hint) {
+function Write-Launcher ($name, $head, $default, $need, $flag, $sink, $hint, [switch]$Managed) {
   # 只有 --cam-dir 要查源：它必须是一份清单文件，缺了就得把人指回 cameras.txt。
   # --input 的源可以是 rtsp:// 也可以是视频文件，交给 exe 自己判断。
   $srcCheck = if ($flag -eq '--cam-dir') { @'
@@ -246,6 +290,37 @@ if not exist "%SRC%" (
 )
 
 '@ } else { '' }
+  $invokeLine = if ($Managed) {
+    @"
+if exist "%~dp0scripts\run_managed.ps1" (
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\run_managed.ps1" -ExePath "%EXE%" $flag "%SRC%" --models models $sink --show-fps --rot180%ARGS%
+) else (
+  "%EXE%" $flag "%SRC%" --models models $sink --auto-record --show-fps --rot180%ARGS%
+)
+"@
+  } else {
+    "`"%EXE%`" $flag `"%SRC%`" --models models $sink --show-fps --rot180%ARGS%"
+  }
+  $endPause = if ($Managed) {
+    @"
+:end
+if "%RC%"=="0" goto :quit
+if defined SWIM_NO_PAUSE goto :quit
+echo.
+echo Press any key to close...
+pause >nul
+:quit
+"@
+  } else {
+    @"
+:end
+if defined SWIM_NO_PAUSE goto :quit
+echo.
+echo Press any key to close...
+pause >nul
+:quit
+"@
+  }
   Write-Gen $name @"
 $head
 
@@ -300,16 +375,13 @@ rem The canvas is rendered rotated 180 degrees (the rig hangs upside down).
 rem It costs nothing: the stitch kernel just writes each pixel to the mirrored
 rem slot, and the single-camera path lets the decoder do it. Append
 rem --no-rot180 to turn it off - later flags win over the ones set here.
-"%EXE%" $flag "%SRC%" --models models $sink --show-fps --rot180%ARGS%
+$invokeLine
 set "RC=%ERRORLEVEL%"
 echo.
 if not "%RC%"=="0" echo [error] exited with code %RC% - see README.txt
 
-:end
-echo.
-echo Press any key to close...
-pause >nul
-endlocal
+$endPause
+endlocal & exit /b %RC%
 "@ $false -Base
 }
 
@@ -399,7 +471,7 @@ rem
 rem ASCII only on purpose: cmd.exe parses .bat with the system ANSI codepage.
 rem Chinese notes are in README.txt.
 '@ 'cameras.txt' 'models\stitch.lut' '--cam-dir' '--web' `
-   'the browser opens by itself; press Ctrl-C here to stop'
+   'opens a dedicated app window (close window = clean stop, single active page); auto-record + COS upload enabled' -Managed
 
 $Arch = if ((Split-Path -Leaf $DetectEngine) -match '\.(sm\d+)-') { $Matches[1] } else { '未知架构' }
 $ArchList = if ($Arches) { $Arches -join ' ' } else { '未探测' }
@@ -471,7 +543,7 @@ RTSP 只有一个挂载点 rtsp://<ip>/live_stream，它给出的是相机当前
 机位是倒挂的，所以三个入口都默认加了 --rot180。这个旋转**不是后处理**：六路那条
 路只是把拼接 kernel 的写入落点改成对角镜像（读写次数一模一样），单相机那条路交给
 解码器的滤镜顺手做掉，两者都不多花一帧的时间、也不多占一块显存。画布尺寸不变，
-相机顺序、标定、检测与统计全都不受影响。临时想看正向就追加 --no-rot180 ——
+相机顺序与标定都不受影响（检测本身非旋转等变，统计略有差异属正常）。临时想看正向就追加 --no-rot180 ——
 后写的参数生效。
 
 预览窗口的热键（焦点要在窗口上）
@@ -489,10 +561,14 @@ RTSP 只有一个挂载点 rtsp://<ip>/live_stream，它给出的是相机当前
 
 浏览器看板（run_6cam_web.bat）
 ------------------------------
-双击后浏览器自己弹出 http://127.0.0.1:8080/ 。页面分两种布局，都能全屏：
+双击后自动弹出独立的 Chrome/Edge 应用窗口（不混入默认浏览器），并与后台服务双向绑定：
+关掉看板窗口会自动优雅收尾录像并退出后台程序，关闭后台程序也会自动关闭看板窗口。
+同一时刻只允许一个网页连接看板；若在别处新开页面，旧页面会被立即断开并显示锁屏提示。
+页面分两种布局，都能全屏：
 
   全景          完整画布 + 上方全场统计栏（画布是扁的，统计放上面不挤画布）
   全景 + 个人   再加一块个人跟随视角与该运动员的个人统计（统计改到右侧）
+  回放          直接回看已录制的原分辨率视频与逐帧对齐分析，支持拖动、倍速、逐帧进退与点人 5K 近景放大跟随（回放期间后台实时分析与录制不受影响）
 
 **在画布上点一名运动员**就切到后者并开始跟随（框重叠时取面积最小的那个，
 一般就是想点的人）。跟随视角纵向锁在他那一条泳道上（上下各多留半米），
@@ -506,7 +582,7 @@ RTSP 只有一个挂载点 rtsp://<ip>/live_stream，它给出的是相机当前
 **正在跟随的那个人，在全景里骨架会亮一圈白光并加粗**，所以即使不开检测框也一眼
 看得出锁定的是谁（他还会被画在最上层，不会被别人的骨架压住）。
 它们对应窗口版的 1/2/3 热键，但**是浏览器自己画的**，不是把画好的像素传过来：
-勾选与取消完全不影响分析帧率，多人同时看各自的勾选也互不干扰。刻度口径与窗口版
+勾选与取消完全不影响分析帧率，多人同时看各自的叠加层勾选也互不干扰（跟随目标全局共享）。刻度口径与窗口版
 同一份（粗线 = 分道绳每 2.5 m，细线均分 0.5 m），因为两边都取自同一处标定；
 跟随视角里只画他这一道，每米一条刻度、每 5 米标米数，字号加大并换成橙黄
 （青色混在水色里读不清），一划推进几米直接读得出来。
@@ -548,12 +624,20 @@ RTSP 只有一个挂载点 rtsp://<ip>/live_stream，它给出的是相机当前
 * 全景流默认缩到 1280 宽再编码（--web-width 改），跟随视角原尺寸推。想更清就调大，
   代价是带宽与一点编码时间（在独立线程上，不占分析帧预算）。
 
-怎么更新
---------
-开发侧双击 scripts\dist.bat inc 出一个增量包（约 0.5 MB：程序本体 + 三个入口 +
-本文件），把整个 swim_analyse_update 文件夹拷进本目录，双击里面的 update.bat。
-它只覆盖不删除，也不动 cameras.txt（现场 IP 在里面）。不要手工挑文件拷。
-增量包里若还带了 models\ 或 DLL，说明模型/依赖也变了，照样双击即可。
+怎么更新与定时运维
+------------------
+* 在线一键更新：双击 update_online.bat（或在浏览器看板右上角点「软件更新」），
+  会弹出独立隔离的软件更新窗口（脱离主看板运行），自动检查云端最新兼容 Light 包、
+  展示下载进度、安全停机保存录制、原子替换并自动重启新版看板；保留 cameras.txt、
+  schedule.json 与 local_data\ 下全部录像。
+* 每日自动开关时刻表：双击 live_schedule.bat 启用每日定时任务（默认 07:00 启动、
+  13:00 优雅重启、22:00 停止；改时段请编辑 schedule.json 后重跑 live_schedule.bat）。
+  查看状态：live_schedule.bat status；取消定时：live_schedule.bat disable。
+* 自动录制与云端上传：run_6cam_web.bat 默认开启人数自动录制（现场 >=3 人自动开录，
+  少于 3 人且持续超过 10 秒容错后自动收尾，录下原分辨率 H.264 干净画布与逐帧对齐分析），
+  并在后台自动上传已完结会话到 COS（national-swimming-raw-1306404449/swimlane-topdown/）。
+  如需临时关闭可追加 --no-auto-record 或 --no-upload。
+* 离线增量更新：开发侧 scripts\dist.bat inc 出离线增量目录，整文件夹拷入双击 update.bat。
 
 看不懂报错时
 ------------
@@ -599,6 +683,79 @@ function Copy-Verified ($md5, $src, $dst) {
   if ($b -ne $md5) { Die "拷贝校验失败: $src -> $dst（md5 $md5 vs $b，重跑一次）" }
 }
 
+# ── 依赖指纹与 Light 包清单（仿 lidar_projects）────────────────────────────
+$PackagedUtc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [Globalization.CultureInfo]::InvariantCulture)
+$StampLocal  = Get-Date -Format 'yyyyMMdd_HHmmss_fff'
+$ProtectedRel = @('cameras.txt', 'schedule.json')
+
+$DepItems = @($Plan | Where-Object { -not $_.Base -and ($ProtectedRel -notcontains $_.Rel) } | Sort-Object Rel)
+$DepLines = ($DepItems | ForEach-Object { "$($_.Sha256) $($_.Rel -replace '\\', '/')" }) -join "`n"
+$ShaObj = [Security.Cryptography.SHA256]::Create()
+try {
+  $DepSha256 = [BitConverter]::ToString($ShaObj.ComputeHash([Text.Encoding]::UTF8.GetBytes($DepLines))).Replace('-', '').ToLowerInvariant()
+} finally { $ShaObj.Dispose() }
+
+$BinHashes = [ordered]@{}
+foreach ($it in ($Plan | Where-Object { $_.Base -and $_.Rel -like '*.exe' } | Sort-Object Rel)) {
+  $BinHashes[($it.Rel -replace '\\', '/')] = $it.Sha256
+}
+$LightItems = @($Plan | Where-Object { $_.Base } | Sort-Object Rel)
+
+function Write-LightZip ($targetDir, [string]$CompatSha = '') {
+  $lightStage = Join-Path $Gen 'light_stage'
+  if (Test-Path -LiteralPath $lightStage) { Remove-Item -LiteralPath $lightStage -Recurse -Force }
+  New-Item -ItemType Directory -Path $lightStage -Force | Out-Null
+  $relList = @()
+  foreach ($it in $LightItems) {
+    $relUnix = $it.Rel -replace '\\', '/'
+    $relList += $relUnix
+    Copy-Verified $it.Md5 $it.Src (Join-Path $lightStage $it.Rel)
+  }
+  $reqSha = $DepSha256
+  if ($CompatSha) {
+    $reqSha = $CompatSha.ToLowerInvariant()
+    $detOnnxSrc = Join-Path $Root 'cpp\models\detect.onnx'
+    Copy-Verified (Get-Md5 $detOnnxSrc) $detOnnxSrc (Join-Path $lightStage 'model_updates\detect.onnx')
+    $relList += 'model_updates/detect.onnx'
+    Copy-Verified (Get-Md5 $DetectEngine) $DetectEngine (Join-Path $lightStage 'model_updates\detect_ota.engine')
+    $relList += 'model_updates/detect_ota.engine'
+  }
+  $lightMeta = [ordered]@{
+    schema        = 'swim-light-package-v1'
+    mode          = 'light'
+    sport         = 'swimming'
+    kind          = 'live'
+    packaged_utc  = $PackagedUtc
+    requires      = [ordered]@{ schema = 'swim-package-dependencies-v1'; sha256 = $reqSha }
+    binary_sha256 = $BinHashes
+    files         = $relList
+  }
+  $lightJson = ($lightMeta | ConvertTo-Json -Depth 5)
+  Write-Text (Join-Path $lightStage 'light-package.json') $lightJson $false
+
+  New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
+  $lightZip = Join-Path $targetDir "swim_analyse_light_$StampLocal.zip"
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  if (Test-Path -LiteralPath $lightZip) { Remove-Item -LiteralPath $lightZip -Force }
+  [IO.Compression.ZipFile]::CreateFromDirectory($lightStage, $lightZip, [IO.Compression.CompressionLevel]::Optimal, $false)
+  if (-not (Test-Path -LiteralPath $lightZip)) { Die "生成 Light 包失败: $lightZip" }
+  Say "Light 轻量更新包：$lightZip  $(Show-Size $lightZip)（$($relList.Count) 个文件，依赖指纹 $reqSha）"
+  return $lightZip
+}
+
+function Show-Size ($p) {   # 目录或文件的总字节 -> 人话
+  $b = (Get-ChildItem -LiteralPath $p -Recurse -File | Measure-Object -Sum Length).Sum
+  if (-not $b) { $b = (Get-Item -LiteralPath $p).Length }
+  if ($b -ge 1GB) { '{0:N1} GB' -f ($b / 1GB) } else { '{0:N1} MB' -f ($b / 1MB) }
+}
+
+if ($Light) {
+  $distParent = Split-Path -Parent $Out
+  [void](Write-LightZip $distParent $OtaCompatDepsSha)
+  Remove-Gen
+  exit 0
+}
+
 if ($Inc) {
   $Out = "${Out}_update"
   if (-not (Test-Path -LiteralPath $Manifest)) {
@@ -620,33 +777,58 @@ if ($Rebase) {
 Remove-Item -LiteralPath $Out -Recurse -Force -EA SilentlyContinue
 New-Item -ItemType Directory -Path $Out -Force | Out-Null
 
-# 增量包的取舍：基础件（exe + 入口 + README，合 0.5 MB）无条件带；大件按整行
+# 增量包的取舍：基础件（exe + 入口 + README）无条件带；大件按整行
 # 比对基准（md5 + 包内路径，避免「md5 同而路径不同」或反之被当成命中）。
-# @() 包一层：清单只剩一行时 Get-Content 返回单个字符串，直接转 HashSet[string]
-# 会按 IEnumerable<char> 拆成一堆单字符。
 $Have = if ($Inc) {
   [Collections.Generic.HashSet[string]] @(Get-Content -LiteralPath $Manifest)
 } else { $null }
 $n = 0
-# 增量里进包的大件。cameras.txt 不算：它是模板，update.bat 刻意跳过不覆盖
-# （现场 IP 在里面），带上只是提醒人去手工 diff，不代表目标机的依赖过时。
 $bigs = New-Object Collections.ArrayList
 foreach ($it in $Plan) {
   if ($Inc -and -not $it.Base) {
     if ($Have.Contains("$($it.Md5) $($it.Rel)")) { continue }
-    if ($it.Rel -ne 'cameras.txt') { $bigs.Add($it.Rel) | Out-Null }
+    if ($ProtectedRel -notcontains $it.Rel) { $bigs.Add($it.Rel) | Out-Null }
   }
   Copy-Verified $it.Md5 $it.Src (Join-Path $Out $it.Rel)
   $n++
 }
 
-function Show-Size ($p) {   # 目录或文件的总字节 -> 人话
-  $b = (Get-ChildItem -LiteralPath $p -Recurse -File | Measure-Object -Sum Length).Sum
-  if (-not $b) { $b = (Get-Item -LiteralPath $p).Length }
-  if ($b -ge 1GB) { '{0:N1} GB' -f ($b / 1GB) } else { '{0:N1} MB' -f ($b / 1MB) }
-}
-
 if (-not $Inc) {
+  # 写出 package-files.json（供一键在线更新与时刻表校验依赖指纹和版本）
+  $fullMeta = [ordered]@{
+    schema        = 'swim-full-package-v1'
+    sport         = 'swimming'
+    kind          = 'live'
+    packaged_utc  = $PackagedUtc
+    dependencies  = [ordered]@{ schema = 'swim-package-dependencies-v1'; sha256 = $DepSha256; count = $DepItems.Count }
+    binary_sha256 = $BinHashes
+    files         = @($Plan | ForEach-Object { $_.Rel -replace '\\', '/' } | Sort-Object)
+  }
+  Write-Text (Join-Path $Out 'package-files.json') ($fullMeta | ConvertTo-Json -Depth 5) $false
+
+  # 隔离 PATH 实测包内 ffmpeg/ffprobe 自启动，彻底杜绝交付包缺 DLL（-1073741515）
+  foreach ($toolName in 'ffmpeg.exe', 'ffprobe.exe') {
+    $toolExe = Join-Path $Out $toolName
+    $psiCheck = New-Object Diagnostics.ProcessStartInfo
+    $psiCheck.FileName = $toolExe
+    $psiCheck.Arguments = '-version'
+    $psiCheck.WorkingDirectory = $Out
+    $psiCheck.UseShellExecute = $false
+    $psiCheck.RedirectStandardOutput = $true
+    $psiCheck.RedirectStandardError = $true
+    $psiCheck.EnvironmentVariables['PATH'] = "$Out;$env:SystemRoot\System32"
+    $pCheck = [Diagnostics.Process]::Start($psiCheck)
+    [void]$pCheck.StandardOutput.ReadToEnd()
+    $errCheck = $pCheck.StandardError.ReadToEnd()
+    $pCheck.WaitForExit()
+    $rcCheck = $pCheck.ExitCode
+    $pCheck.Dispose()
+    if ($rcCheck -ne 0) {
+      Die "交付包自检失败：$toolName 在隔离 PATH 下退出码 $rcCheck（$($errCheck.Trim())）"
+    }
+  }
+  Say '自检通过：交付包内 ffmpeg.exe / ffprobe.exe 在隔离 PATH 下均可正常启动'
+
   # 基准只在第一次建立，之后要 dist.bat rebase 才动 —— 见文件头那段。
   if (Test-Path -LiteralPath $Manifest) {
     Say "基准保持不变（$(Split-Path -Leaf $Manifest)）。这份全能包部署到目标机后跑 scripts\dist.bat rebase"
@@ -656,7 +838,9 @@ if (-not $Inc) {
   }
   Say "全能包 $n 个文件 $(Show-Size $Out)$(if ($Lean) { '（精简）' })"
   Say "engine: $(Split-Path -Leaf $DetectEngine) -> models\detect.engine"
-  Say "目标机零安装：自带 cudart / VC 运行库 / ffmpeg$(if (-not $Lean) { ' / ONNX + TRT 构建资源' })"
+  Say "目标机零安装：自带 cudart / VC 运行库 / ffmpeg / swim_cos$(if (-not $Lean) { ' / ONNX + TRT 构建资源' })"
+  # 与 lidar_projects 一致：全能包末尾顺手生成一个带时间戳的 Light 更新 ZIP
+  [void](Write-LightZip (Split-Path -Parent $Out))
 } else {
   # 覆盖脚本。刻意不删目标目录里的旧文件：增量只做覆盖，删文件要人来判断
   # （目标机上可能有现场改过的 cameras.txt、跑出来的 json、重烘的 engine）。
@@ -702,6 +886,10 @@ goto :end
 if /I "%~1"=="update.bat" goto :eof
 if /I "%~1"=="cameras.txt" (
   echo   cameras.txt  SKIPPED - your venue IPs are in it. Diff by hand.
+  goto :eof
+)
+if /I "%~1"=="schedule.json" (
+  echo   schedule.json  SKIPPED - your venue schedule is in it. Diff by hand.
   goto :eof
 )
 copy /y "%~1" "%DST%\" >nul && echo   %~1 || set "RC=1"

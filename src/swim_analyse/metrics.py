@@ -35,9 +35,10 @@ ADAPTIVE_WINDOW = 6.0
 ADAPTIVE_PROMINENCE_RATIO = 0.2
 
 # 过零检测的滞回阈值（相对信号峰峰值），必须先跌破 -δ 再升破 +δ 才算一次，
-# 防止零点附近抖动重复计数
+# 防止零点附近抖动重复计数；DIR_MIN_DISP_PX 为更新前进方向的最小鼻子净位移（像素）
 HYSTERESIS_RATIO = 0.15
 ZC_MIN_INTERVAL = 0.3
+DIR_MIN_DISP_PX = 1.0
 
 # 瞬时速度：每 SAMPLE_DT 秒输出一个值，用最近 WINDOW_SEC 秒的位移求平均
 SPEED_SAMPLE_DT = 0.2
@@ -130,9 +131,9 @@ def _detect_zero_crossings(signal, fps):
     return smoothed, np.array(crossings, int)
 
 
-def _angle(kpts, scores, a, b, c):
+def _angle(kpts, scores, a, b, c, kpt_thr=KPT_THR):
     """∠abc（弧度）。三点任一置信度不足返回 NaN。"""
-    if min(scores[a], scores[b], scores[c]) < KPT_THR:
+    if min(scores[a], scores[b], scores[c]) < kpt_thr:
         return np.nan
     v1, v2 = kpts[a] - kpts[b], kpts[c] - kpts[b]
     n1, n2 = np.linalg.norm(v1), np.linalg.norm(v2)
@@ -141,30 +142,46 @@ def _angle(kpts, scores, a, b, c):
     return float(np.arccos(np.clip(np.dot(v1, v2) / (n1 * n2), -1.0, 1.0)))
 
 
-def _elbow_angles(frames):
+def _elbow_angles(frames, kpt_thr=KPT_THR, fps=30.0):
     """frames: [(kpts, scores)] -> 左右肘角度序列（弧度）。"""
+    del fps
     return tuple(
-        np.array([_angle(k, s, sh, el, wr) for k, s in frames])
+        np.array([_angle(k, s, sh, el, wr, kpt_thr) for k, s in frames])
         for sh, el, wr in ((SHOULDER_L, ELBOW_L, WRIST_L),
                            (SHOULDER_R, ELBOW_R, WRIST_R)))
 
 
-def _wrist_x_head(frames):
+def _wrist_x_head(frames, kpt_thr=KPT_THR, fps=30.0):
     """
-    frames: [(kpts, scores)] -> 左右手腕沿前进方向相对鼻子的带符号位移（像素）。
+    frames: [(kpts, scores)] -> 左右手腕沿当前前进方向相对鼻子的带符号位移（像素）。
 
-    前进方向由该目标鼻子 x 坐标的首末净位移判定，使"手腕在头前方"恒为正，
-    与游动朝向无关。
+    前进方向由近 SPEED_WINDOW_SEC 滑动窗内的鼻子净位移判定（带 DIR_MIN_DISP_PX 死区），
+    使"手腕在头前方"恒为正，既与初始游动朝向无关，也支持泳者到边折返后继续游下一趟。
     """
-    nose_x = [k[NOSE][0] for k, s in frames if s[NOSE] >= KPT_THR]
-    sign = -1.0 if len(nose_x) >= 2 and nose_x[-1] < nose_x[0] else 1.0
-    out = []
-    for wrist in (WRIST_L, WRIST_R):
-        out.append(np.array([
-            sign * (k[wrist][0] - k[NOSE][0])
-            if min(s[wrist], s[NOSE]) >= KPT_THR else np.nan
-            for k, s in frames]))
-    return tuple(out)
+    dir_win = max(2, int(fps * SPEED_WINDOW_SEC))
+    # 用首段有效鼻子的净位移初始化方向，保证单向序列从第 0 帧即对称（无开局翻号）
+    init_noses = [float(k[NOSE][0]) for k, s in frames if s[NOSE] >= kpt_thr][:dir_win]
+    sign = (-1.0 if len(init_noses) >= 2
+            and init_noses[-1] - init_noses[0] <= -DIR_MIN_DISP_PX else 1.0)
+
+    nose_hist = []
+    out_l, out_r = [], []
+    for k, s in frames:
+        if s[NOSE] < kpt_thr:
+            out_l.append(np.nan)
+            out_r.append(np.nan)
+            continue
+        nx = float(k[NOSE][0])
+        nose_hist.append(nx)
+        if len(nose_hist) > dir_win:
+            nose_hist.pop(0)
+        if len(nose_hist) >= 2:
+            dx = nx - nose_hist[0]
+            if abs(dx) >= DIR_MIN_DISP_PX:
+                sign = -1.0 if dx < 0.0 else 1.0
+        out_l.append(sign * (k[WRIST_L][0] - nx) if s[WRIST_L] >= kpt_thr else np.nan)
+        out_r.append(sign * (k[WRIST_R][0] - nx) if s[WRIST_R] >= kpt_thr else np.nan)
+    return np.array(out_l, float), np.array(out_r, float)
 
 
 # 每种信号：如何从关键点算信号、如何从信号找划水事件、画图时的纵轴含义
@@ -176,7 +193,7 @@ SIGNALS = {
 }
 
 
-def count_strokes(interp_data, fps, stroke_type, signal="elbow_angle"):
+def count_strokes(interp_data, fps, stroke_type, signal="elbow_angle", kpt_thr=KPT_THR):
     """
     interp_data: interpolate_keypoints 的输出 {tid: {frame_idx: (kpts, scores)}}
 
@@ -194,7 +211,7 @@ def count_strokes(interp_data, fps, stroke_type, signal="elbow_angle"):
     for tid, frame_map in interp_data.items():
         items = sorted(frame_map.items())
         frame_idxs = np.array([fi for fi, _ in items])
-        raw_l, raw_r = spec["build"]([kf for _, kf in items])
+        raw_l, raw_r = spec["build"]([kf for _, kf in items], kpt_thr=kpt_thr, fps=fps)
 
         if split_sides:
             series = [("Left", raw_l), ("Right", raw_r)]

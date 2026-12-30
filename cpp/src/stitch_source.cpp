@@ -36,10 +36,10 @@ namespace {
 /// 解码器自身需要 + extra_hw_frames；给不够会在 receive_frame 处**卡住**
 /// （不是报错），给太多只是白占显存（每张 4K NV12 约 12 MB）。
 ///
-/// 我们同时扣着的上界：画布环 ring 格各 1 帧 + 预取队列 kLaneQueue + 正在解的 1。
-/// 默认 ring=4 时是 4+3+1=8，但实测取 8 会在 live 流上把解码器卡死几秒
-/// （相机 4K@60 的 DPB 比离线片段更深），所以留一倍余量。
-constexpr int kExtraHwFrames = 16;
+/// 我们同时扣着的上界：正在拼接的 cur_frames 1 + 预取队列 kLaneQueue(3) +
+/// 直播顶帧 last_(1) + 正在解的 1 = 6（拼接同步后即释放源帧，不再随画布环扣押）。
+/// 给到 13 留足 7 帧 DPB 余量（4K@60 相机 DPB 比离线片段深），同时比原先 16 省 3 帧/路。
+constexpr int kExtraHwFrames = 13;
 /// 每路预取深度：解码与拼接重叠够用，再深只是延迟增大。
 constexpr int kLaneQueue = 3;
 /// 直播流连续读失败多少次就判定要重连。单次失败通常是 5 s 的 socket 超时
@@ -60,14 +60,6 @@ std::string av_msg(const std::string& what, int code) {
   char buf[AV_ERROR_MAX_STRING_SIZE] = {};
   av_strerror(code, buf, sizeof buf);
   return what + " 失败: " + buf;
-}
-
-/// uri 是网络流吗（决定要不要下 rtsp/超时那组选项）。
-bool is_stream(const std::string& uri) {
-  for (const char* p : {"rtsp://", "rtsps://", "rtmp://", "http://", "https://",
-                        "udp://", "srt://"})
-    if (uri.rfind(p, 0) == 0) return true;
-  return false;
 }
 
 /// codec -> cuvid 解码器名。NVDEC 只有这两种在本项目的分辨率下可用
@@ -332,6 +324,16 @@ class NvdecLane {
       if (rc == 0) {
         SWIM_CHECK(out->format == AV_PIX_FMT_CUDA,
                    path_ + " 解出的不是 CUDA 帧（hw_device_ctx 没生效？）");
+        if (out->hw_frames_ctx) {
+          const auto* fc =
+              reinterpret_cast<const AVHWFramesContext*>(out->hw_frames_ctx->data);
+          SWIM_CHECK(fc->sw_format == AV_PIX_FMT_NV12,
+                     path_ + " 像素格式为 " +
+                         (av_get_pix_fmt_name(fc->sw_format)
+                              ? av_get_pix_fmt_name(fc->sw_format)
+                              : "?") +
+                         "，拼接 kernel 只支持 8bit NV12（请把相机设为 8bit H.264/HEVC）");
+        }
         read_fails_ = 0;
         healthy_ = true;
         return true;
@@ -486,14 +488,16 @@ LaneUris uris_from_dir(const std::string& dir, const StitchLut& lut) {
   LaneUris out;
   for (int i = 0; i < lut.lanes(); ++i) {
     const std::string& cam = lut.camera(i);
+    const std::string exact  = cam + ".mp4";
+    const std::string suffix = "_" + cam + ".mp4";
     std::vector<std::string> hits;
     for (const auto& e : fs::directory_iterator(dir)) {
       const std::string name = e.path().filename().string();
       // AppleDouble 残片（._name）会匹配后缀，且只有 4 KB 非视频内容
       if (name.rfind("._", 0) == 0) continue;
-      if (e.path().extension() != ".mp4") continue;
-      if (name.size() > cam.size() + 4 &&
-          name.compare(name.size() - cam.size() - 4, cam.size(), cam) == 0)
+      if (name == exact ||
+          (name.size() >= suffix.size() &&
+           name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0))
         hits.push_back(e.path().string());
     }
     SWIM_CHECK(hits.size() == 1,
@@ -653,12 +657,6 @@ class StitchFrameSource final : public FrameSource {
     for (auto& s : slots_) {
       SWIM_CUDA(cudaMalloc(&s.canvas, bytes_));
       SWIM_CUDA(cudaEventCreateWithFlags(&s.done, cudaEventDisableTiming));
-      // lane 描述每帧变（NV12 平面指针），锁页 host 一份 + device 一份，
-      // H2D 只有几百字节，与拼接 kernel 同 stream 顺序执行
-      SWIM_CUDA(cudaHostAlloc(&s.host_lanes, sizeof(StitchLane) * size_t(n),
-                              cudaHostAllocDefault));
-      SWIM_CUDA(cudaMalloc(&s.dev_lanes, sizeof(StitchLane) * size_t(n)));
-      s.frames.resize(size_t(n), nullptr);
     }
     printf("[Stitch] %d 路 NVDEC -> 画布 %dx%d，环 %d x %.1f MB，%.2f fps 总帧 %lld%s\n",
            n, lut_->canvas_w(), lut_->canvas_h(), ring_n_, double(bytes_) / 1e6,
@@ -694,21 +692,25 @@ class StitchFrameSource final : public FrameSource {
     if (drops > 0)
       printf("[Stitch] 直播流累计丢弃 %lld 帧（追不上相机帧率时的正常行为）\n",
              static_cast<long long>(drops));
-    if (recon > 0 || held_ > 0)
+    if (recon > 0 || held_.load() > 0)
       printf("[Stitch] 掉线重连 %lld 次，整帧沿用旧画面 %lld 帧\n",
-             static_cast<long long>(recon), static_cast<long long>(held_));
+             static_cast<long long>(recon), static_cast<long long>(held_.load()));
+    // 先置停机位并停掉各路解码，唤醒可能卡在 pop() 或背压上的拼接预取线程
+    {
+      std::lock_guard<std::mutex> lk(stitch_mu_);
+      stitch_stop_ = true;
+    }
+    stitch_cv_room_.notify_all();
+    stitch_cv_ready_.notify_all();
     for (auto& lane : lanes_)
-      if (lane) lane->stop();                    // 先停线程，再回收显存
+      if (lane) lane->stop();
+    if (stitch_worker_.joinable()) stitch_worker_.join();
     if (stream_) cudaStreamSynchronize(stream_);
     for (auto*& f : last_)
       if (f) av_frame_free(&f);
     for (auto& s : slots_) {
-      for (auto*& f : s.frames)
-        if (f) av_frame_free(&f);
       if (s.canvas) cudaFree(s.canvas);
       if (s.done) cudaEventDestroy(s.done);
-      if (s.host_lanes) cudaFreeHost(s.host_lanes);
-      if (s.dev_lanes) cudaFree(s.dev_lanes);
     }
     if (stream_) cudaStreamDestroy(stream_);
     lanes_.clear();                    // 每路自带 hw ctx，随它一起释放
@@ -716,86 +718,33 @@ class StitchFrameSource final : public FrameSource {
   }
 
   bool next(GpuFrame& out) override {
-    // 解码线程在这里才起（构造时只探参数）。放在 next() 而不是构造函数里，是为了
-    // 让「烘 engine 的那几分钟」发生在相机没被 PLAY 的时候，见构造函数末尾。
+    // 解码与拼接预取线程都在这里才起（构造时只探参数，避免烘 engine 期间拉流堆缓冲）。
     if (!started_) {
       started_ = true;
-      printf("[Stitch] 模型已就绪，开始取帧（%d 路解码线程）\n", lut_->lanes());
+      printf("[Stitch] 模型已就绪，开始取帧（%d 路解码线程 + 异步拼接线程）\n",
+             lut_->lanes());
       fflush(stdout);
       stat_decoded_.assign(lanes_.size(), 0);   // 到帧率的差分基准从此刻起算
       stat_ms_ = now_ms();
       for (auto& lane : lanes_)
         if (lane) lane->start(pace_, fps_);
+      stitch_worker_ = std::thread([this] { stitch_loop(); });
     }
-    const int n = lut_->lanes();
-    Slot& s = slots_[size_t(idx_ % ring_n_)];
-    // 复用这一格前：等它上一轮的拼接读完源帧，然后把 surface 还给解码器
-    SWIM_CUDA(cudaEventSynchronize(s.done));
-    for (auto*& f : s.frames)
-      if (f) av_frame_free(&f);
-
-    int fresh = 0;                       // 本帧真正拿到新帧的路数
-    for (int i = 0; i < n; ++i) {
-      StitchLane lane = lut_->lanes_view()[size_t(i)];
-      NvdecLane* src = lanes_[size_t(i)].get();
-      AVFrame* f = nullptr;
-      if (src) {
-        // Stall（只可能是直播路）时用本路上一帧顶住：一台相机掉线不该让整块
-        // 画布停住。还没有可顶的帧（开机时相机未就绪）就让这一路留黑，
-        // 与「未配置的相机」同一条路 —— 绝不在这里空转等，否则 q/ESC 停不下来。
-        const NvdecLane::Got got = src->pop(f);
-        if (got == NvdecLane::Got::End) {   // 任一在用的路真结束即整体结束
-          for (int j = 0; j < i; ++j)
-            if (s.frames[size_t(j)]) av_frame_free(&s.frames[size_t(j)]);
-          return false;
-        }
-        if (got == NvdecLane::Got::Frame) ++fresh;
-        else if (last_[size_t(i)]) f = ref_of(last_[size_t(i)]);
+    std::unique_lock<std::mutex> lk(stitch_mu_);
+    stitch_cv_ready_.wait(lk, [this] {
+      return !stitch_q_.empty() || stitch_done_ || stitch_stop_;
+    });
+    if (stitch_q_.empty()) {
+      if (stitch_err_) {
+        auto e = stitch_err_;
+        stitch_err_ = nullptr;
+        std::rethrow_exception(e);
       }
-      if (!f) {
-        // 未配置的相机：权重给 0，kernel 里这一路对累加无贡献（画布留黑）。
-        // 指针置空是刻意的 —— 权重为 0 时 kernel 不会取样，留着野指针更危险。
-        lane.weight = nullptr;
-        lane.luma = lane.chroma = nullptr;
-        lane.bw = lane.bh = 0;
-        s.host_lanes[i] = lane;
-        continue;
-      }
-      s.frames[size_t(i)] = f;
-      // 留一份引用当「上一帧」。引用的是同一张 surface（不拷像素），代价是每路
-      // 多扣一张 NV12（4K 约 12 MB），kExtraHwFrames 已含这份余量。
-      if (src && src->live()) {
-        if (last_[size_t(i)]) av_frame_free(&last_[size_t(i)]);
-        last_[size_t(i)] = ref_of(f);
-      }
-      lane.luma = f->data[0];
-      lane.chroma = f->data[1];
-      lane.luma_pitch = f->linesize[0];
-      lane.chroma_pitch = f->linesize[1];
-      s.host_lanes[i] = lane;
+      return false;
     }
-    // 一帧都没拿到新画面（唯一那台相机正在重连、或开机时还没出第一帧）：
-    // 按帧率放行，别空转刷同一张画布把 CPU 跑满。pop 的 300 ms 超时只在
-    // 「本路还没被标记不健康」时才会等，所以这一条是必需的兜底。
-    if (fresh == 0) {
-      ++held_;
-      std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(
-          fps_ > 0 ? 1000.0 / fps_ : 33.0));
-    }
-    SWIM_CUDA(cudaMemcpyAsync(s.dev_lanes, s.host_lanes,
-                              sizeof(StitchLane) * size_t(n),
-                              cudaMemcpyHostToDevice, stream_));
-    launch_stitch(s.dev_lanes, n, static_cast<uint8_t*>(s.canvas),
-                  lut_->canvas_w(), lut_->canvas_h(), lut_->src_w(),
-                  lut_->src_h(), rot180_, stream_);
-    SWIM_CUDA(cudaEventRecord(s.done, stream_));
-    // 下游在别的 stream 上读它，而 Pipeline 不做跨 stream 等待，故在此等一次
-    SWIM_CUDA(cudaEventSynchronize(s.done));
-
-    out.data = static_cast<uint8_t*>(s.canvas);
-    out.w = lut_->canvas_w();
-    out.h = lut_->canvas_h();
-    out.index = idx_++;
+    out = stitch_q_.front();
+    stitch_q_.pop();
+    stitch_cv_room_.notify_one();
     return true;
   }
 
@@ -828,7 +777,7 @@ class StitchFrameSource final : public FrameSource {
       }
     }
     snprintf(buf, sizeof buf, " 丢%lld 顶%lld 重连%lld",
-             static_cast<long long>(drops), static_cast<long long>(held_),
+             static_cast<long long>(drops), static_cast<long long>(held_.load()),
              static_cast<long long>(recon));
     return s + buf;
   }
@@ -847,14 +796,113 @@ class StitchFrameSource final : public FrameSource {
     return f;
   }
 
-  /// 画布环的一格：画布显存 + 拼接完成事件 + 该帧的 lane 描述与源帧。
+  /// 画布环的一格：画布显存 + 拼接完成事件（lane 描述按值传参进 kernel，无需额外缓冲）。
   struct Slot {
-    void*        canvas = nullptr;
-    cudaEvent_t  done = nullptr;
-    StitchLane*  host_lanes = nullptr;
-    StitchLane*  dev_lanes = nullptr;
-    std::vector<AVFrame*> frames;
+    void*       canvas = nullptr;
+    cudaEvent_t done   = nullptr;
   };
+
+  void finish_stitch(std::exception_ptr e) {
+    std::lock_guard<std::mutex> lk(stitch_mu_);
+    stitch_err_  = e;
+    stitch_done_ = true;
+    stitch_cv_ready_.notify_all();
+  }
+
+  /// 后台异步拼接线程：在推理算第 t 帧的同时提前取第 t+1 帧的六路 NVDEC 并完成拼接，
+  /// 下游通过 GpuFrame::ready 事件在 GPU 流间同步，不阻塞 CPU。
+  void stitch_loop() try {
+    const int n = lut_->lanes();
+    // 队列容量 = 1：1 格给上游异步收尾 + 1 格正在推理 + 1 格在队列待取 + 1 格正在拼 = 4 格，
+    // 在默认 ring=4 下物理上绝不覆写正在被读取的画布，同时完全隐藏拼接与取帧等待。
+    const size_t q_cap = size_t(std::max(1, ring_n_ - 3));
+    for (;;) {
+      {
+        std::unique_lock<std::mutex> lk(stitch_mu_);
+        stitch_cv_room_.wait(lk, [this, q_cap] {
+          return stitch_q_.size() < q_cap || stitch_stop_;
+        });
+        if (stitch_stop_) break;
+      }
+
+      Slot& s = slots_[size_t(idx_ % ring_n_)];
+      // 本帧的六路源帧只在拼接 kernel 期间持有：推出 GpuFrame 后本线程等待 s.done
+      // 立刻归还 NV12 surface，避免扣押整个画布环。
+      struct FrameGuard {
+        std::vector<AVFrame*> frames;
+        explicit FrameGuard(size_t count) : frames(count, nullptr) {}
+        ~FrameGuard() {
+          for (auto*& f : frames)
+            if (f) av_frame_free(&f);
+        }
+      } cur{size_t(n)};
+
+      StitchParams params{};
+      params.n = n;
+      int fresh = 0;
+      bool eof = false;
+      for (int i = 0; i < n; ++i) {
+        StitchLane lane = lut_->lanes_view()[size_t(i)];
+        NvdecLane* src = lanes_[size_t(i)].get();
+        AVFrame* f = nullptr;
+        if (src) {
+          const NvdecLane::Got got = src->pop(f);
+          if (got == NvdecLane::Got::End) { eof = true; break; }
+          if (got == NvdecLane::Got::Frame) ++fresh;
+          else if (last_[size_t(i)]) f = ref_of(last_[size_t(i)]);
+        }
+        if (!f) {
+          lane.weight = nullptr;
+          lane.luma = lane.chroma = nullptr;
+          lane.bw = lane.bh = 0;
+          params.lanes[i] = lane;
+          continue;
+        }
+        cur.frames[size_t(i)] = f;
+        if (src && src->live()) {
+          if (last_[size_t(i)]) av_frame_free(&last_[size_t(i)]);
+          last_[size_t(i)] = ref_of(f);
+        }
+        lane.luma = f->data[0];
+        lane.chroma = f->data[1];
+        lane.luma_pitch = f->linesize[0];
+        lane.chroma_pitch = f->linesize[1];
+        params.lanes[i] = lane;
+      }
+      if (eof) break;
+
+      if (fresh == 0) {
+        ++held_;
+        std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(
+            fps_ > 0 ? 1000.0 / fps_ : 33.0));
+      }
+      launch_stitch(params, static_cast<uint8_t*>(s.canvas),
+                    lut_->canvas_w(), lut_->canvas_h(), lut_->src_w(),
+                    lut_->src_h(), rot180_, stream_);
+      SWIM_CUDA(cudaEventRecord(s.done, stream_));
+
+      GpuFrame out;
+      out.data  = static_cast<uint8_t*>(s.canvas);
+      out.w     = lut_->canvas_w();
+      out.h     = lut_->canvas_h();
+      out.index = idx_++;
+      out.ready = s.done;
+      {
+        std::lock_guard<std::mutex> lk(stitch_mu_);
+        if (stitch_stop_) {
+          SWIM_CUDA(cudaEventSynchronize(s.done));
+          break;
+        }
+        stitch_q_.push(out);
+      }
+      stitch_cv_ready_.notify_one();
+      // 推完就让下游在 GPU 侧排入推理；本线程等完 s.done 立刻归还 6 路 NV12 surface
+      SWIM_CUDA(cudaEventSynchronize(s.done));
+    }
+    finish_stitch(nullptr);
+  } catch (...) {
+    finish_stitch(std::current_exception());
+  }
 
   std::unique_ptr<StitchLut>  lut_;
   std::vector<std::unique_ptr<NvdecLane>> lanes_;
@@ -866,13 +914,20 @@ class StitchFrameSource final : public FrameSource {
   bool    rot180_ = false;             // 画布整体转 180°，在拼接落点上完成
   double  fps_ = 0;
   int64_t total_ = -1, idx_ = 0;
-  int64_t held_ = 0;                   // 整帧都是「顶住的旧帧」的次数
+  std::atomic<int64_t> held_{0};       // 整帧都是「顶住的旧帧」的次数（跨线程读）
   // status() 的差分基准。const 方法里要更新，故 mutable —— 它只被后处理线程
   // （--show-fps 的打印处）调用，单读者，不需要加锁。
   mutable double               stat_ms_ = 0;
   mutable std::vector<int64_t> stat_decoded_;
   bool    pace_ = false;               // 混合来源：离线路按帧率限速
-  bool    started_ = false;            // 解码线程已起（首次 next() 时置位）
+  bool    started_ = false;            // 解码与拼接线程已起（首次 next() 时置位）
+
+  std::thread             stitch_worker_;
+  std::mutex              stitch_mu_;
+  std::condition_variable stitch_cv_ready_, stitch_cv_room_;
+  std::queue<GpuFrame>    stitch_q_;
+  bool                    stitch_stop_ = false, stitch_done_ = false;
+  std::exception_ptr      stitch_err_;
 };
 
 }  // namespace

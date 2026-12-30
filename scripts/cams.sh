@@ -48,8 +48,7 @@ CAM_FPS="${CAM_FPS-$(sed -n 's/.*[Pp]\([0-9.]*\)$/\1/p' <<<"$CAM_FMT")}"
 # stream1（子流）的目标参数。只有 CAM_STREAM=1 时下发。
 SUB_W="${SUB_W:-1920}"; SUB_H="${SUB_H:-1080}"; SUB_FPS="${SUB_FPS:-30}"
 
-FFPROBE="$ROOT/../swim_6cam_4k/third_party/ffmpeg/bin/ffprobe.exe"
-command -v ffprobe >/dev/null && FFPROBE=ffprobe
+FFPROBE="${FFPROBE:-ffprobe}"
 
 ok()   { printf '\033[1;32m[ok]\033[0m   %s\n' "$1"; }
 bad()  { printf '\033[1;31m[fail]\033[0m %s\n' "$1"; }
@@ -132,6 +131,7 @@ setup_one() {
 # 真实拉一次流，确认 LUT 期望的分辨率、编码与我们配的帧率都对得上。
 # 串行做：同一台相机最多约 4 个并发 RTSP 会话，六路并行 verify 会互相挤掉。
 verify_one() {
+  command -v "$FFPROBE" >/dev/null 2>&1 || { bad "找不到 ffprobe（请安装 ffmpeg 并加入 PATH，或设 FFPROBE=）"; return 1; }
   local name="$1" url; url="$(cam_url "$name")"
   local line
   line="$("$FFPROBE" -v error -rtsp_transport tcp -timeout 8000000 \
@@ -185,11 +185,20 @@ case "${1:-probe}" in
   list) write_list ;;
   run)
     write_list
+    EXE="$ROOT/cpp/build/Release/swim_analyse.exe"
+    [[ -x "$EXE" ]] || EXE="$ROOT/cpp/build/swim_analyse"
+    [[ -x "$EXE" ]] || { bad "未找到 $EXE，请先构建（scripts/build.bat）"; exit 1; }
+    # Git Bash 直接跑 Windows exe 需把 TRT DLL 目录转成 /d/... 形式加入 PATH
+    trt_lib="${SWIM_TRT_LIB:-D:/WindowsProject/workspace/TRT/TensorRT-10.11.0.33/lib}"
+    if [[ -d "$trt_lib" ]]; then
+      command -v cygpath >/dev/null 2>&1 && trt_lib="$(cygpath -u "$trt_lib")"
+      export PATH="$trt_lib:$PATH"
+    fi
     # 默认把 --fps 钉在 CAM_FMT 的帧率上（理由见 CAM_FPS 的注释）；用户在
     # "${@:2}" 里自己传了 --fps 则以他为准，不重复下发。
     fps_arg=()
     [[ -n "$CAM_FPS" && "$CAM_FPS" != 0 && "$*" != *--fps* ]] && fps_arg=(--fps "$CAM_FPS")
-    exec "$ROOT/cpp/build/Release/swim_analyse.exe" --cam-dir "$CAM_LIST" \
+    exec "$EXE" --cam-dir "$CAM_LIST" \
          --models cpp/models --preview --show-fps "${fps_arg[@]}" "${@:2}"
     ;;
   *)

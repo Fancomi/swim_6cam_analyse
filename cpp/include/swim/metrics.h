@@ -26,6 +26,7 @@
 #include <cmath>
 #include <deque>
 #include <limits>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -57,8 +58,10 @@ class Tracker {
  private:
   /// 存整个 Person 而不只是框：ghost 要把关键点也一并停在原地，
   /// 且 IoU 匹配用的坐标就在里面，不必再存一份。
+  /// 用 std::map 而非 unordered_map：活跃 track 仅数十个，按 id 升序遍历让
+  /// stable_sort 与 ghost 输出均严格确定，不依赖哈希桶序。
   struct Track { Person p; int lost; };
-  std::unordered_map<int, Track> tracks_;
+  std::map<int, Track> tracks_;
   float iou_thr_;
   int   max_lost_;
   int   ghost_;
@@ -100,9 +103,13 @@ class MetricsTracker {
 
   /// 一路信号的滑窗。位置 = 该 track 的第几次观测（与 Python 一致：信号数组按
   /// 观测序排列，未检出的帧不占位置），末尾 NaN 空洞在下一个有效样本到达时插值。
+  /// raw(5) -> med(11) -> sm(cap_-14) 三级增量推进：每新到 1 点只算 1 次中值与
+  /// 1 次 SG 卷积（O(1)），数学上与全窗重算逐位等价。
   struct Chan {
-    std::deque<float> v;          ///< 已补齐的样本，末位对应位置 pos
-    int64_t pos       = -1;       ///< v.back() 的位置序号
+    std::deque<float> raw;        ///< 最近 kMed 个已补齐的原始样本，末位对应 pos
+    std::deque<float> med;        ///< 最近 kSg 个中值滤波样本
+    std::deque<float> sm;         ///< 滑窗内全部支撑完整的 SG 平滑样本
+    int64_t pos       = -1;       ///< raw.back() 的位置序号
     int64_t hole      = 0;        ///< 末尾待插值补齐的 NaN 个数
     int64_t last_ev   = kNever;   ///< 上次计入的划水事件位置
     int64_t last_eval = kNever;   ///< 已判定过的最后位置
@@ -112,37 +119,36 @@ class MetricsTracker {
     /// 只增不减，故是因果的、O(1) 的，不必留全序列。
     float   gmin =  std::numeric_limits<float>::max();
     float   gmax = -std::numeric_limits<float>::max();
-    int64_t begin() const { return pos - int64_t(v.size()) + 1; }
   };
   struct Pt { int64_t f; float x, y; };
 
   struct State {
     Chan           ch[2];             ///< split 时为左/右，否则只用 ch[0]（左右均值）
     std::deque<Pt> center;            ///< 框中心轨迹，用于速度
-    float   nose_x0 = std::nanf("");  ///< 首个可信的鼻子 x，用于定前进方向
-    float   dir = 1.f;                ///< 前进方向符号（仅 wrist_x_head 会变）
+    std::deque<float> nose_hist;      ///< 近 SPEED_WINDOW_SEC 内的有效鼻子 x，用于定前进方向
+    float   dir = 1.f;                ///< 当前前进方向符号（仅 wrist_x_head 用，支持折返）
     int64_t first_frame = -1;         ///< 速度采样网格的原点
     int64_t speed_slot  = -1;         ///< 已取值的采样格序号（格内前向填充）
     int64_t last_frame  = -1;
     float   speed = std::nanf("");
   };
 
-  /// 本帧左右两路原始信号（NaN 表示该帧不可信）。
+  /// 本帧左右两路原始信号（NaN 表示该帧不可信）；wrist_x_head 已乘当前前进方向。
   void raw_signals(const Person& p, State& s, float& l, float& r) const;
+  /// 推入一个有限值并增量推进 raw -> med -> sm。
+  void push_sample(Chan& c, float x) const;
   /// 压入一帧样本（NaN 只记账，等下一个有效值来插值），并把窗口裁到 cap_。
   void push(Chan& c, float x) const;
-  /// 窗口内平滑，并按信号类型对新暴露的位置逐个判定（每个位置只判一次）。
-  /// dir 为信号方向符号，在此处施加（中值与 SG 都与取负可交换）。
-  void detect(Chan& c, float dir);
+  /// 按信号类型对新暴露的位置逐个判定（每个位置只判一次）。
+  void detect(Chan& c);
   /// 波谷计数：对齐 find_peaks(-x, distance, height=局部均值, prominence=局部幅度*0.2)。
-  /// p 为位置序号，t 为其在 sm_ 中的下标。
+  /// p 为位置序号，t 为其在 c.sm 中的下标。
   void count_valley(Chan& c, int64_t p, int t, float mean, float span) const;
   /// 滞回过零计数：先跌破 -delta 再升破 +delta 记一次。
   void count_cross(Chan& c, int64_t p, int t, float delta) const;
   void update_speed(State& s, int64_t frame) const;
 
   std::unordered_map<int, State> st_;
-  std::vector<float> med_, sm_;      ///< 平滑用的复用缓冲（热路径不做堆分配）
   double  fps_;
   float   ppm_, kpt_thr_;
   bool    split_;
@@ -150,6 +156,8 @@ class MetricsTracker {
   int64_t gap_stroke_, gap_zc_;      ///< 两次事件的最小间隔（样本数）
   int64_t look_;                     ///< 判定点右侧前视（样本数），供拓扑 prominence
   int64_t cap_;                      ///< 信号滑窗样本数，同时是局部自适应统计窗宽
+  int64_t sm_cap_;                   ///< 平滑样本滑窗上限 = cap_ - 2*kLag
+  size_t  dir_win_;                  ///< wrist_x_head 方向滑窗长度（有效鼻子观测数）
   double  keep_speed_;               ///< 速度窗跨度（帧）
   int64_t speed_step_;               ///< 速度采样格步长（帧）
 };

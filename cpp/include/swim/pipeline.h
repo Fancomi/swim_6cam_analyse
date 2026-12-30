@@ -81,10 +81,9 @@ class Channel {
 };
 
 struct PipelineOptions {
-  std::string models_dir  = "cpp/models";  // 放 detect.onnx / pose.onnx
-  std::string engine_dir  = "cpp/models";  // engine 缓存目录
-  int    detect_size      = 640;           // 必须与 detect.onnx 的输入尺寸一致
-                                           // (yolo_swim_detect 训练 imgsz=640)
+  std::string models_dir  = "cpp/models";  // 放 detect.onnx / pose.onnx 及 engine 缓存
+  int    detect_size      = 1280;          // 必须与 detect.onnx 的输入长边一致
+                                           // (yolo_swim_detect 主线训练 1280x544 矩形)
   float  conf_thr         = 0.25f;
   float  kpt_thr          = 0.4f;
   int    max_persons      = kMaxPersons;
@@ -104,9 +103,16 @@ struct PipelineOptions {
   int    queue_depth      = 3;
   bool   fp16             = true;
   int64_t max_frames      = 0;             // 0 = 不限
-  /// 需要图像（渲染/预览）时置 true：每帧多一次整帧 D2H。
+  /// 需要图像（渲染/预览/看板）时置 true：预分配整帧回读环。
   /// 纯分析模式保持 false —— 全链路只回读关键点，约 9 KB/帧。
   bool   need_image       = false;
+  /// 可选按帧开关（仅 need_image=true 时生效）：返回 false 则跳过本帧整帧回传
+  /// （例如纯 --web 模式下无人打开网页时零回传）。空表示每帧都回传。
+  std::function<bool(int64_t)> need_frame;
+  /// 可选 GPU 缩放目标宽度（仅 need_image=true 时生效）：返回 (0, src_w) 之间
+  /// 的值时，在独立 copy_stream 上由 GPU 直接缩放到该宽度再回传，大幅降低 PCIe
+  /// 流量与 CPU 缩放开销；返回 0 或 >= src_w 表示回传原图。
+  std::function<int(int64_t)>  d2h_width;
 
   /// 参数区间自检（构造前调用；越界参数会在 kernel 里表现为越界或死循环，
   /// 在这里一次性挡掉比在 GPU 上崩溃好定位）。
@@ -171,7 +177,13 @@ class Pipeline {
   Timers          timers_;
 
   std::unique_ptr<TrtEngine> det_, pose_;
-  cudaStream_t               stream_ = nullptr;
+  int                        det_w_       = 0;
+  int                        det_h_       = 0;
+  cudaStream_t               stream_      = nullptr;
+  cudaStream_t               copy_stream_ = nullptr;   // 独立 DMA 回传流，不阻塞推理计算
+  uint8_t*                   d_scaled_    = nullptr;   // GPU 下采样目标缓冲（按需分配）
+  size_t                     scaled_cap_  = 0;
+  cudaEvent_t                prev_copy_ev_= nullptr;   // 上一帧 D2H 完成事件，防覆盖源帧
 
   // 预分配的 device 中间缓冲（运行期不再分配）。
   // boxes/conf/kpts/scores 连成一块 d_blob_，回读只需一次 D2H（约 9 KB）。

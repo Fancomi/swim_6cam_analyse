@@ -33,6 +33,7 @@ PYTHON="$ROOT/.venv/bin/python"
 for f in scripts/run.sh scripts/install.sh scripts/test.sh scripts/cams.sh; do
   run "语法 $(basename "$f")" bash -n "$f"
 done
+[[ -f scripts/zip.sh ]] && run "语法 zip.sh" bash -n scripts/zip.sh
 
 # .bat 只能是「无 BOM + CRLF + 纯 ASCII」：cmd.exe 把 BOM 当第一条命令的一部分
 # （`@echo off` 变乱码），中文又按系统 ANSI 代码页解，换台机器就是乱码。
@@ -215,17 +216,17 @@ else
       "$EXE" --input "$CANVAS" --models cpp/models --max-frames 1200
 
   else
-    # 基线三元组（RTX 4080 Laptop / data/20260730 与 20260730-4k-raw / 默认参数）
+    # 基线三元组（RTX 4080 Laptop / data/20260730 与 20260730-4k-raw / 默认参数, v3 5k 1280x544）
     [[ $CPP -eq 1 ]] && {
-      baseline "画布 3000 帧      " "24107 63 875" \
+      baseline "画布 3000 帧      " "42795 43 1218" \
         "$EXE" --input "$CANVAS" --models cpp/models --max-frames 3000 --show-fps
-      baseline "画布 3000 帧 rot180" "24233 90 859" \
+      baseline "画布 3000 帧 rot180" "42618 49 1189" \
         "$EXE" --input "$CANVAS" --models cpp/models --max-frames 3000 --show-fps --rot180
     }
     [[ $STITCH -eq 1 ]] && {
-      baseline "六路 3000 帧      " "25078 91 883" \
+      baseline "六路 3000 帧      " "42880 55 1231" \
         "$EXE" --cam-dir "$CAMS" --models cpp/models --max-frames 3000 --show-fps
-      baseline "六路 3000 帧 rot180" "25578 119 883" \
+      baseline "六路 3000 帧 rot180" "42745 72 1213" \
         "$EXE" --cam-dir "$CAMS" --models cpp/models --max-frames 3000 --show-fps --rot180
     }
   fi

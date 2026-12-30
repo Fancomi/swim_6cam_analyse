@@ -51,8 +51,9 @@ constexpr double kSlotHoldSec = 1.5;
 }  // namespace
 
 StatsBoard::StatsBoard(int canvas_w, int canvas_h, float ppm, double fps,
-                       float kpt_thr)
-    : cw_(canvas_w), ch_(canvas_h), ppm_(ppm), kpt_thr_(kpt_thr), fps_(fps) {}
+                       float kpt_thr, bool live)
+    : cw_(canvas_w), ch_(canvas_h), ppm_(ppm), kpt_thr_(kpt_thr), fps_(fps),
+      live_(live) {}
 
 int StatsBoard::lane_of(float cy) const {
   const double margin = kGridMarginM * ppm_;
@@ -149,9 +150,29 @@ void StatsBoard::update(const FrameResult& fr, double elapsed_sec, int sel) {
     for (int& id : v) {
       if (id < 0) continue;
       const auto it = sum_.find(id);
-      if (it == sum_.end() || fr.index - it->second.last > hold) id = -1;
+      if (it == sum_.end()) {
+        id = -1;
+      } else if (fr.index - it->second.last > hold) {
+        // 同步清零 Track::slot，避免离场旧 track 与补号新人撞成同一个「x 道 y 号」
+        it->second.slot = 0;
+        id = -1;
+      }
     }
     while (!v.empty() && v.back() < 0) v.pop_back();
+  }
+  // 直播长跑（无 --json）时定期回收已离场超 10 分钟且未选中的历史 track，
+  // 并把其计数并入 pruned_*，防止 7x24 运行内存单调增长。
+  if (live_ && fr.index > 0 && fr.index % 1800 == 0) {
+    const int64_t ttl = int64_t(fps_ * 600.0);
+    for (auto it = sum_.begin(); it != sum_.end();) {
+      if (it->first != sel && it->second.slot == 0 && fr.index - it->second.last > ttl) {
+        ++pruned_tracks_;
+        pruned_strokes_ += it->second.strokes;
+        it = sum_.erase(it);
+      } else {
+        ++it;
+      }
+    }
   }
   track_camera(sel);
 }
@@ -172,8 +193,10 @@ void StatsBoard::track_camera(int sel) {
   for (const auto& q : cur_)
     if (q.track_id == sel) { p = &q; break; }
   if (!p) { fsel_ = -1; return; }        // 未选或本帧不在场 -> 前端显示「已离场」
-  // 纵向目标 = 所在泳道的中心线；在池岸（lane 0）时退回人本身的 y
-  const int lane = lane_of(p->cy());
+  // 纵向目标 = 带迟滞的所在泳道中心线（与标签/分道占用同口径，避免压绳游时镜头跳道）；
+  // 在池岸（lane 0）时退回人本身的 y。
+  const auto it = sum_.find(sel);
+  const int lane = it != sum_.end() ? it->second.lane : lane_of(p->cy());
   const float ty = lane ? float((kGridMarginM + (lane - 0.5) * kLanePitchM) * ppm_)
                         : p->cy();
   if (fsel_ != sel) { fsel_ = sel; fx_ = p->cx(); fy_ = ty; return; }   // 刚选中即对准
@@ -184,7 +207,7 @@ void StatsBoard::track_camera(int sel) {
 }
 
 int StatsBoard::total_strokes() const {
-  int n = 0;
+  int n = pruned_strokes_;
   for (const auto& [id, t] : sum_) n += t.strokes;
   return n;
 }

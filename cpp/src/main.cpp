@@ -12,14 +12,21 @@
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <process.h>
+#include <shellapi.h>
+#else
+#include <unistd.h>
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <csignal>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
@@ -29,6 +36,7 @@
 #include "swim/metrics.h"
 #include "swim/pipeline.h"
 #include "swim/proc.h"
+#include "swim/recorder.h"
 #include "swim/stats.h"
 #include "swim/web.h"
 #ifdef SWIM_HAS_STITCH
@@ -41,7 +49,8 @@ namespace {
 
 cv::Scalar id_color(int id) {   // 与 web 前端同一个散列（common.h 的 id_rgb）
   const uint32_t c = id_rgb(id);
-  return cv::Scalar((c >> 16) & 255, (c >> 8) & 255, c & 255);
+  // OpenCV 为 BGR 顺序，id_rgb 返回 0xRRGGBB
+  return cv::Scalar(c & 255, (c >> 8) & 255, (c >> 16) & 255);
 }
 
 /// 叠加层的三个开关。预览窗口里按 1/2/3 实时切换，`--out` 落盘用当前状态
@@ -57,7 +66,8 @@ struct Overlay {
 struct Args {
   PipelineOptions opt;                  // 参数默认值只在 pipeline.h 定义一份
                                         // （--help 也从这里现取，见 help_rows）
-  WebOptions  web;                      // 同上，默认值只在 web.h 定义一份
+  WebOptions    web;                    // 同上，默认值只在 web.h 定义一份
+  RecordOptions rec;                    // 自动/手动对齐录制参数
   std::string input, out, json, dump;
   std::string cam_dir, lut;             // 六路拼接输入：片段目录 + 查找表
   std::string dump_canvas;              // 首帧画布原样落 PNG（拼接对照用）
@@ -71,6 +81,35 @@ struct Args {
   float       fps = 0.f;                // 0 = 用源自报的帧率
   DecoderPref decoder   = DecoderPref::Auto;
 };
+
+// 进程退出信号桥接：Ctrl-C 或计划任务停机时优雅停止流水线，保证正在进行的录制完整落盘
+std::atomic<Pipeline*> g_active_pipe{nullptr};
+#ifdef _WIN32
+BOOL WINAPI console_ctrl_handler(DWORD type) {
+  if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT ||
+      type == CTRL_CLOSE_EVENT || type == CTRL_SHUTDOWN_EVENT) {
+    if (auto* p = g_active_pipe.load()) {
+      p->request_stop();
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+#else
+void posix_sig_handler(int) {
+  if (auto* p = g_active_pipe.load()) p->request_stop();
+}
+#endif
+
+std::string executable_dir() {
+#ifdef _WIN32
+  char buf[MAX_PATH] = {};
+  const DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
+  if (n > 0 && n < MAX_PATH)
+    return std::filesystem::path(buf).parent_path().string();
+#endif
+  return std::filesystem::current_path().string();
+}
 
 /// --queue-depth 的上限，只在 CLI 这一层拦：队列每格在渲染模式下对应一整帧
 /// 锁页内存（5002x2102 约 31.5 MB），16 格已经是 500 MB 量级，再大只会白占内存。
@@ -141,7 +180,7 @@ std::vector<HelpRow> help_rows() {
                               "用于与离线拼接逐像素对照"},
     {"--max-frames", "N", sfmt("只处理前 N 帧 (默认 %lld = 不限)",
                                static_cast<long long>(d.max_frames))},
-    {"--detect-size", "N", sfmt("detect 输入方形边长, 须与 onnx 一致 (默认 %d)",
+    {"--detect-size", "N", sfmt("detect 输入长边, 须与 onnx 长边一致 (默认 %d; 支持矩形如 1280x544)",
                                 d.detect_size)},
     {"--max-persons", "N", sfmt("pose 最大人数，显存按此预留 (默认 %d, 上限 %d)",
                                 d.max_persons, kMaxPersons)},
@@ -171,12 +210,12 @@ std::vector<HelpRow> help_rows() {
                            a.ov.kpts ? "" : "不")},
     {"--no-boxes", "", sfmt("启动时不画框与标签 (默认%s画，预览中按 2 切换)",
                             a.ov.boxes ? "" : "不")},
-    {"--grid", "", sfmt("启动时画米制标尺网格，每 1 m 一条 (默认%s画，\n"
+    {"--grid", "", sfmt("启动时画米制标尺网格，粗线=2.5m泳道/细线=0.5m (默认%s画，\n"
                         "预览中按 3 切换；间距由 --ppm 决定)",
                         a.ov.grid ? "" : "不")},
     {"--rot180", "", sfmt("画面整体转 180°（默认%s转，尺寸不变）。在帧源里就地\n"
                           "完成而非后处理：六路拼接只改写入落点，单画布走解码器\n"
-                          "滤镜，两者都零额外开销；检测与统计不受影响。\n"
+                          "滤镜，两者都零额外开销；检测非旋转等变，故各自对基线。\n"
                           "--no-rot180 是它的反向开关（同时给时后写的生效），\n"
                           "供交付包的入口脚本默认开启、现场临时关掉",
                           a.rot180 ? "" : "不")},
@@ -199,6 +238,13 @@ std::vector<HelpRow> help_rows() {
                               a.web.width)},
     {"--web-quality", "N", sfmt("看板 JPEG 质量 1..100 (默认 %d)", a.web.quality)},
     {"--no-browser", "", "开 --web 但不自动弹浏览器"},
+    {"--auto-record", "", sfmt("开启按现场人数自动录制对齐视频+分析 (默认%s开；--no-auto-record 关闭)",
+                               a.rec.enabled ? "" : "不")},
+    {"--record-dir", "DIR", sfmt("自动/手动录制会话输出目录 (默认 %s)", a.rec.dir.c_str())},
+    {"--record-min-persons", "N", sfmt("触发自动录制的在场人数阈值 (默认 %d)", a.rec.min_persons)},
+    {"--record-grace", "SEC", sfmt("人数不足时的容错等待秒数，超时才停录 (默认 %g)", a.rec.grace_sec)},
+    {"--record-bitrate", "M", sfmt("主线原分辨率 H.264 码率上限 Mbps (默认 %d，0=不限)", a.rec.bitrate_mbps)},
+    {"--record-segment", "SEC", sfmt("连续录制无缝分段时长秒数 (默认 %.0f=5分钟，0=不分段)", a.rec.segment_sec)},
     {"--show-fps", "", "实时打印吞吐"},
     {"--fp32", "", "engine 算子用 fp32 (默认 fp16)。注意 ONNX 若是\n"
                    "fp16 权重导出的，这只放宽算子精度，不等于真 fp32"},
@@ -253,7 +299,7 @@ bool parse(int argc, char** argv, Args& a) {
     if      (k == "--input")       a.input = need(i);
     else if (k == "--cam-dir")     a.cam_dir = need(i);
     else if (k == "--stitch-lut")  a.lut = need(i);
-    else if (k == "--models")      o.models_dir = o.engine_dir = need(i);
+    else if (k == "--models")      o.models_dir = need(i);
     else if (k == "--out")         a.out = need(i);
     else if (k == "--json")        a.json = need(i);
     else if (k == "--dump")        a.dump = need(i);
@@ -300,6 +346,17 @@ bool parse(int argc, char** argv, Args& a) {
     else if (k == "--web-width")   { a.serve = true; a.web.width = int(integer(i, k, 160, 8192)); }
     else if (k == "--web-quality") { a.serve = true; a.web.quality = int(integer(i, k, 1, 100)); }
     else if (k == "--no-browser")  a.web.open_browser = false;
+    else if (k == "--auto-record") a.rec.enabled = true;
+    else if (k == "--no-auto-record") a.rec.enabled = false;
+    else if (k == "--record-dir")  a.rec.dir = need(i);
+    else if (k == "--record-min-persons")
+      a.rec.min_persons = int(integer(i, k, 1, kMaxPersons));
+    else if (k == "--record-grace")
+      a.rec.grace_sec = num(i, k, 0.0, 3600.0);
+    else if (k == "--record-bitrate")
+      a.rec.bitrate_mbps = int(integer(i, k, 0, 500));
+    else if (k == "--record-segment")
+      a.rec.segment_sec = num(i, k, 0.0, 86400.0);
     else if (k == "--fp32")        o.fp16 = false;
     else if (k == "--decoder") {
       // 严格校验：拼错的值（如 cpuu）必须报错。早先的三元链把一切非
@@ -325,8 +382,8 @@ bool parse(int argc, char** argv, Args& a) {
   SWIM_CHECK(a.input.empty() != a.cam_dir.empty(),
              "--input（已拼画布）与 --cam-dir（六路实时拼接）必须且只能给一个");
   if (a.lut.empty()) a.lut = o.models_dir + "/stitch.lut";
-  // 只有要图像（落盘、预览、看板或导出画布）才付整帧 D2H；纯分析模式只回读关键点
-  o.need_image = !a.out.empty() || a.preview || a.serve || !a.dump_canvas.empty();
+  // 只有要图像（落盘、预览、看板、自动录制或导出画布）才预留回读环；纯分析模式只回读关键点
+  o.need_image = !a.out.empty() || a.preview || a.serve || a.rec.enabled || !a.dump_canvas.empty();
   o.validate();
   return true;
 }
@@ -345,70 +402,6 @@ std::unique_ptr<FrameSource> make_source(const Args& a) {
       "--cam-dir 不可用；请装 ffmpeg 开发包后重新构建，或改用 --input");
 #endif
 }
-
-/// H.264 写出器：先试 OpenCV(avc1→mp4v)，都开不了则退到外部 ffmpeg 管道。
-///
-/// 回退存在的原因：Windows 上 vcpkg 的 opencv4 未启用 ffmpeg 特性，videoio 只剩
-/// MSMF。MSMF 的 H.264 编码器在 1080p/4K 能开，但画布分辨率 5002x2102 直接
-/// isOpened()==false。同机 NVENC 也用不了（驱动 571.96 只提供 NVENC API 13.0，
-/// ffmpeg 8.1 要求 13.1），所以编码器定为 libx264。
-/// 走独立进程还有个附带好处：编码与本进程的 GPU 推理天然并行。
-class Writer {
- public:
-  Writer(const std::string& path, int w, int h, double fps) {
-    for (const char* cc : {"avc1", "mp4v"}) {
-      w_.open(path, cv::VideoWriter::fourcc(cc[0], cc[1], cc[2], cc[3]), fps,
-              {w, h});
-      if (w_.isOpened()) {
-        printf("[Writer] %s codec=%s (opencv)\n", path.c_str(), cc);
-        return;
-      }
-    }
-    char cmd[1024];
-    snprintf(cmd, sizeof cmd,
-             "ffmpeg -hide_banner -loglevel error -y -f rawvideo -pix_fmt bgr24 "
-             "-s %dx%d -r %.4f -i - -c:v libx264 -preset veryfast -crf 23 "
-             "-pix_fmt yuv420p \"%s\"", w, h, fps, path.c_str());
-    // 写侧不需要大缓冲：编码比我们写得快，攒下的字节数就是 ffmpeg 的一次读间隔
-    pipe_ = std::make_unique<Proc>(cmd, Proc::Mode::Write);
-    SWIM_CHECK(bool(*pipe_), "无法打开输出 " + path + "（OpenCV 与 ffmpeg 管道均失败）");
-    bytes_ = size_t(w) * h * 3;
-    printf("[Writer] %s codec=libx264 (ffmpeg 管道)\n", path.c_str());
-  }
-
-  /// 析构只收尸不报错：正常路径由 main 显式调 close() 检查退出码，
-  /// 异常路径已经在抛别的东西了，析构里再抛会直接 terminate。
-  /// 收尸本身由 ~Proc 完成（幂等）。
-  ~Writer() = default;
-
-  void write(const cv::Mat& m) {
-    if (!pipe_) { w_.write(m); return; }
-    SWIM_CHECK(m.isContinuous(), "帧数据非连续，无法直接写管道");
-    ++frames_;
-    if (fwrite(m.data, 1, bytes_, pipe_->file()) == bytes_) return;
-    // 短写只说明管道断了，真正的原因在 ffmpeg 的退出码里 —— 先收尸拿到它，
-    // 否则只剩"写失败"这种没有指向性的报错，还会漏掉断在第几帧
-    throw std::runtime_error("写 ffmpeg 管道失败：第 " + std::to_string(frames_) +
-                             " 帧短写，ffmpeg 退出码 " +
-                             std::to_string(pipe_->close()) +
-                             "（其 stderr 见上方；PATH 里有 ffmpeg 吗？）");
-  }
-
-  /// 显式关闭：管道要等 ffmpeg 落完 moov 才算写完，别拖到 main 结束后。
-  /// 退出码非 0 必须报出来，否则视频缺 moov 而程序声称成功。
-  void close() {
-    const int code = pipe_ ? pipe_->close() : 0;   // OpenCV 模式无子进程
-    SWIM_CHECK(code == 0, "ffmpeg 编码进程退出码 " + std::to_string(code) +
-                              "，视频可能不完整（已写 " +
-                              std::to_string(frames_) + " 帧）");
-  }
-
- private:
-  cv::VideoWriter w_;
-  std::unique_ptr<Proc> pipe_;         // 空 = 走 OpenCV VideoWriter
-  size_t  bytes_ = 0;
-  int64_t frames_ = 0;
-};
 
 /// 米制标尺网格：**粗线是泳道分割线**（每 2.5 m，纵向正落在那 9 排分道绳上），
 /// 细线以它为基准把每条泳道均分 5 格（0.5 m）。用途是目视量距离、核对速度口径
@@ -500,12 +493,12 @@ void draw(cv::Mat& img, const FrameResult& fr, const StatsBoard& board,
       if (p.scores[e[0]] < kpt_thr || p.scores[e[1]] < kpt_thr) continue;
       cv::line(img, pt(p.kpts[e[0] * 2], p.kpts[e[0] * 2 + 1]),
                pt(p.kpts[e[1] * 2], p.kpts[e[1] * 2 + 1]),
-               {0, 255, 0}, th, cv::LINE_AA);
+               {0, 255, 0}, th, cv::LINE_8);
     }
     for (int k = 0; k < kNumKpts; ++k)
       if (p.scores[k] >= kpt_thr)
         cv::circle(img, pt(p.kpts[k * 2], p.kpts[k * 2 + 1]), r, {0, 0, 255},
-                   cv::FILLED, cv::LINE_AA);
+                   cv::FILLED, cv::LINE_8);
   }
 }
 
@@ -602,11 +595,127 @@ int main(int argc, char** argv) try {
          src->fps(), static_cast<long long>(src->total()), src->backend(),
          a.rot180 ? " 旋转180°" : "");
 
+  // 汇总与序列化都交给 StatsBoard：[Summary]、--json 与看板的 /stats 共用一份口径，
+  // 于是「控制台看到的数字」与「网页看到的数字」不可能分叉。
+  StatsBoard board(src->width(), src->height(), a.opt.ppm, src->fps(), a.opt.kpt_thr,
+                   src->total() < 0 && a.json.empty());
+
+  std::unique_ptr<AutoRecorder> recorder;
+  if (a.rec.enabled || a.serve) {
+    recorder = std::make_unique<AutoRecorder>(
+        a.rec, src->width(), src->height(), src->fps(), a.opt.ppm, a.opt.kpt_thr);
+    if (a.rec.enabled) {
+      printf("[Record] 自动录制已启用：>=%d 人触发，<%d 人容错 %.0fs 停止，每 %.0fs 无缝分段，输出 %s（原分辨率 H.264 限 %dM）\n",
+             a.rec.min_persons, a.rec.min_persons, a.rec.grace_sec,
+             a.rec.segment_sec, a.rec.dir.c_str(), a.rec.bitrate_mbps);
+      fflush(stdout);
+    }
+  }
+
+  std::atomic<WebServer*> web_ptr{nullptr};
+  // 按需回传与 GPU 侧下采样：纯 --web / --auto-record（无 --out 与 --preview）时，
+  // 无人看网页且未在录制时零回传；仅看全景流且未在录制时 GPU 缩到 --web-width 再回传；
+  // 只要开录或打开跟随视角，自动切回 5002x2102 原分辨率。
+  if (a.opt.need_image && a.out.empty() && !a.preview) {
+    const bool need_first = !a.dump_canvas.empty();
+    AutoRecorder* rptr = recorder.get();
+    a.opt.need_frame = [need_first, rptr, &web_ptr](int64_t idx) {
+      if (need_first && idx == 0) return true;
+      if (rptr && rptr->want_full_frame()) return true;
+      auto* w = web_ptr.load(std::memory_order_acquire);
+      return w && (w->wants_canvas() || w->wants_follow());
+    };
+    const int web_w = a.web.width;
+    a.opt.d2h_width = [need_first, web_w, rptr, &web_ptr](int64_t idx) {
+      if (need_first && idx == 0) return 0;
+      if (rptr && rptr->want_full_frame()) return 0;
+      auto* w = web_ptr.load(std::memory_order_acquire);
+      if (w && w->wants_canvas() && !w->wants_follow()) return web_w;
+      return 0;
+    };
+  }
+
   Pipeline pipe(a.opt, src->fps());
 
-  std::unique_ptr<Writer> writer;
+  // 构造 WebServer 在 Pipeline 与 AutoRecorder 之后，保证析构时先停 HTTP 线程
+  std::unique_ptr<WebServer> web;
+  if (a.serve) {
+    a.web.record_dir = a.rec.dir;
+    WebCallbacks cb;
+    const auto exe_root = std::filesystem::path(executable_dir());
+    const std::string upd_ui  = (exe_root / "scripts" / "update_ui.ps1").string();
+    const std::string upd_bat = (exe_root / "update_online.bat").string();
+    const int web_port = a.web.port;
+    const int self_pid =
+#ifdef _WIN32
+        _getpid();
+#else
+        int(getpid());
+#endif
+    cb.service_json = [self_pid, rptr = recorder.get()] {
+      char buf[256];
+      snprintf(buf, sizeof buf,
+               "{\"service\":\"swim_6cam\",\"pid\":%d,\"recording\":%s,\"auto_record\":%s,\"single_page\":true}",
+               self_pid,
+               (rptr && rptr->is_recording()) ? "true" : "false",
+               (rptr && rptr->auto_enabled()) ? "true" : "false");
+      return std::string(buf);
+    };
+    cb.request_stop = [&pipe] {
+      printf("\n[Service] 收到本机优雅停机请求，正在收尾…\n");
+      fflush(stdout);
+      pipe.request_stop();
+    };
+    if (recorder) {
+      AutoRecorder* rptr = recorder.get();
+      cb.record_json     = [rptr] { return rptr->status_json(); };
+      cb.record_start    = [rptr] { rptr->request_manual_start(); };
+      cb.record_stop     = [rptr] { rptr->request_manual_stop(); };
+      cb.record_set_auto = [rptr](bool on) { rptr->set_auto_enabled(on); };
+    }
+    cb.update_available = [upd_ui, upd_bat] {
+      std::error_code ec;
+      return std::filesystem::is_regular_file(upd_ui, ec) ||
+             std::filesystem::is_regular_file(upd_bat, ec);
+    };
+    cb.update_open = [upd_ui, upd_bat, web_port] {
+#ifdef _WIN32
+      std::error_code ec;
+      if (std::filesystem::is_regular_file(upd_ui, ec)) {
+        std::string cmd = "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"" +
+                          upd_ui + "\" -Port " + std::to_string(web_port);
+        STARTUPINFOA si{};
+        si.cb = sizeof si;
+        PROCESS_INFORMATION pi{};
+        std::vector<char> mutable_cmd(cmd.begin(), cmd.end());
+        mutable_cmd.push_back('\0');
+        const std::string workdir = std::filesystem::path(upd_ui).parent_path().parent_path().string();
+        if (CreateProcessA(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE,
+                           DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+                           nullptr, workdir.c_str(), &si, &pi)) {
+          CloseHandle(pi.hThread);
+          CloseHandle(pi.hProcess);
+          return true;
+        }
+      }
+      if (!std::filesystem::is_regular_file(upd_bat, ec)) return false;
+      const auto rc = reinterpret_cast<intptr_t>(
+          ShellExecuteA(nullptr, "open", upd_bat.c_str(), nullptr,
+                        std::filesystem::path(upd_bat).parent_path().string().c_str(),
+                        SW_SHOWNORMAL));
+      return rc > 32;
+#else
+      return false;
+#endif
+    };
+    web = std::make_unique<WebServer>(a.web, board.meta_json(), std::move(cb));
+    web_ptr.store(web.get(), std::memory_order_release);
+  }
+
+  std::unique_ptr<VideoWriter> writer;
   if (!a.out.empty())
-    writer = std::make_unique<Writer>(a.out, src->width(), src->height(), src->fps());
+    writer = std::make_unique<VideoWriter>(
+        a.out, src->width(), src->height(), src->fps(), a.rec.bitrate_mbps);
 
   // 逐帧 dump：定位框消失发生在哪一层，并把关键点一并导出供 Python 侧复算
   // （CSV: frame,id,x1,y1,x2,y2,conf, 之后 17 组 kN_x,kN_y,kN_s）
@@ -621,12 +730,6 @@ int main(int argc, char** argv) try {
       dump << ",k" << k << "_x,k" << k << "_y,k" << k << "_s";
     dump << '\n';
   }
-
-  // 汇总与序列化都交给 StatsBoard：[Summary]、--json 与看板的 /stats 共用一份口径，
-  // 于是「控制台看到的数字」与「网页看到的数字」不可能分叉。
-  StatsBoard board(src->width(), src->height(), a.opt.ppm, src->fps(), a.opt.kpt_thr);
-  std::unique_ptr<WebServer> web;
-  if (a.serve) web = std::make_unique<WebServer>(a.web, board.meta_json());
   cv::Mat follow;                       // 跟随裁切的落点，copyTo 复用不重复分配
   const double t0 = now_ms();
   double last_log = t0;
@@ -634,10 +737,22 @@ int main(int argc, char** argv) try {
   std::unique_ptr<Preview> preview;
   bool quit = false;
 
+  g_active_pipe.store(&pipe);
+#ifdef _WIN32
+  SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+#else
+  std::signal(SIGINT, posix_sig_handler);
+  std::signal(SIGTERM, posix_sig_handler);
+#endif
+
   pipe.run(*src, [&](const FrameResult& fr) {
+    // 每帧快照一次选中 id：避免同帧内 update / follow_rect / json 读到不同的并发值
+    const int sel = web ? web->selected() : -1;
     // ghost 占位框（lost>0）只参与渲染：人次、track 汇总与 --dump 一律只认真检出，
     // 于是加不加 --ghost，[Summary] 与 CSV 都逐字节不变（见 Person::lost）。
-    board.update(fr, (now_ms() - t0) / 1000.0, web ? web->selected() : -1);
+    board.update(fr, (now_ms() - t0) / 1000.0, sel);
+    // 自动/手动对齐录制排在原地 draw() 之前：录下未画死框的干净原分辨率画布 + 逐帧对齐分析
+    if (recorder) recorder->on_frame(fr, board);
     if (dump.is_open())
       for (const auto& p : fr.persons) {
         if (p.lost) continue;
@@ -662,7 +777,9 @@ int main(int argc, char** argv) try {
       if (web) {
         if (web->wants_canvas()) web->publish_canvas(fr.bgr, fr.w, fr.h);
         int x, y, w, h;
-        if (web->wants_follow() && board.follow_rect(web->selected(), x, y, w, h)) {
+        // 切入跟随视角的过渡帧可能仍是 GPU 缩小图，仅在原图尺寸就绪时裁切避免越界
+        if (fr.w == src->width() && fr.h == src->height() &&
+            web->wants_follow() && board.follow_rect(sel, x, y, w, h)) {
           img(cv::Rect(x, y, w, h)).copyTo(follow);   // ROI 不连续，须拷成 packed
           web->publish_follow(follow.data, w, h);
         }
@@ -684,27 +801,28 @@ int main(int argc, char** argv) try {
     }
     // 统计流最后推：此时 board 已含本帧，前端的叠加层与画面同属一帧。
     // 没人订阅就连 JSON 都不拼（每帧 17×N 个关键点，是笔真开销）。
-    if (web && web->wants_stats()) web->publish_stats(board.json(web->selected()));
+    if (web && web->wants_stats()) web->publish_stats(board.json(sel));
     if (a.show_fps && now_ms() - last_log > 1000) {
       const double el = (now_ms() - t0) / 1000.0;
-      // 「当前 N 人」只数真检出，(+M) 是本帧的 ghost 占位数（0 时不显示）：
-      // 占位数持续偏高就说明 detect 在漏检，与网络掉帧是两件事。
-      // 源侧摘要（六路现拼才有：每路到帧率 + 丢/顶/重连）跟在后面。掉帧时能当场
-      // 分清是「某一路网络」还是「下游算不过来」，见 FrameSource::status()。
       char gh[16] = "";
       if (fr.persons.size() > n_real)
         snprintf(gh, sizeof gh, "(+%zu)", fr.persons.size() - n_real);
-      printf("\r[%.0fs] %lld 帧 %.1f fps  当前 %zu%s 人 %s  ", el,
+      const char* rec_mark = (recorder && recorder->is_recording()) ? " [REC]" : "";
+      printf("\r[%.0fs] %lld 帧 %.1f fps  当前 %zu%s 人%s %s  ", el,
              static_cast<long long>(fr.index + 1), (fr.index + 1) / el,
-             n_real, gh, src->status().c_str());
+             n_real, gh, rec_mark, src->status().c_str());
       fflush(stdout);
       last_log = now_ms();
     }
   });
 
+  g_active_pipe.store(nullptr);
   const double total = now_ms() - t0;
   printf("\n");
+  if (recorder) recorder->finish();     // 优雅收尾未结束的录制（写完 moov 与 session.json）
   if (writer) writer->close();          // 等 ffmpeg 收尾，否则 mp4 缺 moov
+  web_ptr.store(nullptr, std::memory_order_release);
+  web.reset();                          // 先停 HTTP 线程，再析构其他状态
   pipe.timers().report("GPU 流水线", total, pipe.frames_done());
   printf("[Summary] %lld 帧, 累计 %lld 人次, %zu 个 track\n",
          static_cast<long long>(pipe.frames_done()),

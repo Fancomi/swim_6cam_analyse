@@ -134,6 +134,8 @@ class Plan:
         boxes = self._timeit("detect", self._detect, self.det, frame,
                              a.conf, a.iou, a.containment)
         if not boxes:
+            # 空帧也必须推进 tracker，使失踪 track 正常累加 lost 并按 max_lost 淘汰
+            self.tracker.update([])
             return []
         tracked = self.tracker.update(boxes)
         self.all_boxes[fi] = tracked
@@ -269,6 +271,7 @@ class PlanB_UnifiedCanvas(Plan):
         r = self._timeit("pose", self.model, frame, conf=a.conf, verbose=False)[0]
         boxes = _boxes_of(r)
         if not boxes:
+            self.tracker.update([])
             return
 
         # yolo-pose 的 data 是 (N,17,3)：x, y, 可见性；只取 x,y

@@ -83,7 +83,7 @@ message(STATUS "TensorRT: ${TRT_INCLUDE}")
 add_executable(swim_analyse
   src/main.cpp src/pipeline.cpp src/trt_engine.cpp
   src/frame_source.cpp src/proc.cpp src/metrics.cpp src/common.cpp src/kernels.cu
-  src/stats.cpp src/web.cpp src/web_ui.cpp)
+  src/stats.cpp src/recorder.cpp src/web.cpp src/web_ui.cpp)
 
 target_include_directories(swim_analyse PRIVATE include ${TRT_INCLUDE})
 target_link_libraries(swim_analyse PRIVATE
@@ -105,7 +105,7 @@ if(SWIM_ENABLE_STITCH)
     target_compile_definitions(swim_analyse PRIVATE SWIM_HAS_STITCH=1)
     message(STATUS "拼接源: 启用（FFmpeg libav* 已找到）")
   else()
-    message(STATUS "拼接源: 跳过（未找到 FFmpeg libav*，--input-6cam 不可用）")
+    message(STATUS "拼接源: 跳过（未找到 FFmpeg libav*，--cam-dir 不可用）")
   endif()
 endif()
 

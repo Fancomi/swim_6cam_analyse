@@ -3,10 +3,11 @@ rem swim_analyse - build and package for delivery (double-click).
 rem ASCII only on purpose: cmd.exe parses .bat with the system ANSI codepage.
 rem Chinese notes are in CLAUDE.md; this file only orchestrates.
 rem
-rem Two levels, matching "first copy" vs "every update after that":
+rem Three levels, matching "first copy" vs "every update after that":
 rem
-rem   dist.bat            FULL     -> dist\swim_analyse\         about 3.0 GB
-rem   dist.bat inc        UPDATE   -> dist\swim_analyse_update\  about 0.5 MB
+rem   dist.bat            FULL + LIGHT -> dist\swim_analyse\ + swim_analyse_light_*.zip
+rem   dist.bat light      LIGHT ONLY   -> dist\swim_analyse_light_YYYYMMDD_HHmmss_fff.zip
+rem   dist.bat inc        UPDATE       -> dist\swim_analyse_update\  (offline folder)
 rem   dist.bat rebase     mark the current FULL package as "what the target has"
 rem   dist.bat zip        FULL + dist\swim_analyse.zip
 rem   dist.bat inc zip    UPDATE + zip
@@ -40,6 +41,7 @@ set "REBASE="
 :args
 if "%~1"=="" goto :parsed
 if /I "%~1"=="inc" set "MODE=-Inc"
+if /I "%~1"=="light" set "MODE=-Light"
 if /I "%~1"=="rebase" set "REBASE=1"
 if /I "%~1"=="zip" set "ZIP=-Zip"
 rem shift /1 leaves %0 alone. Plain "shift" moves %0 to %1, and then the
@@ -82,19 +84,24 @@ rem    TensorRT engines are baked on first run, not by build.bat, so a fresh
 rem    clone needs one analyse run before the engines exist - dist.ps1 says so
 rem    if they are missing.
 echo.
-if defined MODE (echo [dist] step 2/2  package  ^(incremental^)) else (echo [dist] step 2/2  package  ^(full^))
+if defined MODE (echo [dist] step 2/2  package  ^(%MODE%^)) else (echo [dist] step 2/2  package  ^(full + light^))
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0dist.ps1" %MODE% %ZIP% || goto :fail
 
 echo.
 echo [dist] ok.
 set "RC=0"
+if /I "%MODE%"=="-Light" goto :say_light
 if not defined MODE goto :say_full
 echo        Copy dist\swim_analyse_update\ to the target machine and
 echo        double-click update.bat inside it.
 goto :end
+:say_light
+echo        Light ZIP ready in dist\swim_analyse_light_*.zip.
+echo        Publish via: swim_cos.exe update publish --archive dist\swim_analyse_light_*.zip
+goto :end
 :say_full
 echo        Copy dist\swim_analyse\ to the target machine and
-echo        double-click run_6cam.bat inside it. Nothing to install there.
+echo        double-click run_6cam_web.bat inside it. Nothing to install there.
 echo        Once it is deployed, run: scripts\dist.bat rebase
 goto :end
 
@@ -104,7 +111,9 @@ echo [error] failed with code %ERRORLEVEL% - see the log above.
 set "RC=1"
 
 :end
+if defined SWIM_NO_PAUSE goto :quit
 echo.
 echo Press any key to close...
 pause >nul
+:quit
 endlocal & exit /b %RC%

@@ -196,6 +196,18 @@ def test_interpolate_skips_when_too_few_valid():
     assert np.allclose(out[0][0], 0.0), "有效点少于 2 个时原样保留"
 
 
+def test_interpolate_respects_kpt_thr():
+    """--kpt-thr 应实际决定哪些点算可靠、哪些点进入插值。"""
+    raw = {1: [(0, *_kpts(0, score=0.9)),
+               (1, *_kpts(999, score=0.5)),       # 高于 0.4、低于 0.7
+               (2, *_kpts(10, score=0.9))]}
+    out_low = interpolate_keypoints(raw, kpt_thr=0.4)[1]
+    assert np.allclose(out_low[1][0], 999.0), "kpt_thr=0.4 时 0.5 算可靠，不插值"
+    out_high = interpolate_keypoints(raw, kpt_thr=0.7)[1]
+    assert np.allclose(out_high[1][0], 5.0), "kpt_thr=0.7 时 0.5 不可靠，应插值"
+    assert out_high[1][1][0] == 0.0
+
+
 # ── metrics: 信号处理 ───────────────────────────────────────────────────────
 
 def test_fill_nan():
@@ -335,6 +347,37 @@ def test_count_strokes_all_low_confidence():
     frames = {i: (np.zeros((17, 2)), np.zeros(17)) for i in range(60)}
     res = count_strokes({1: frames}, FPS, "freestyle", "elbow_angle")[1]
     assert res["count"] == 0, "全部低于置信度阈值时不应凭空计数"
+
+
+def test_count_strokes_respects_kpt_thr():
+    """传入更高的 kpt_thr 时，低于该门槛的关键点必须被屏蔽。"""
+    frames, _ = _synthetic_track(n_strokes=4)
+    mid_conf = {fi: (kp, np.full(17, 0.5)) for fi, (kp, _sc) in frames.items()}
+    assert count_strokes({1: mid_conf}, FPS, "freestyle", "elbow_angle", kpt_thr=0.4)[1]["count"] == 8
+    assert count_strokes({1: mid_conf}, FPS, "freestyle", "elbow_angle", kpt_thr=0.7)[1]["count"] == 0
+
+
+def test_wrist_signal_handles_lap_turn():
+    """游完一趟到边折返回游时，滑动窗方向判定应让去程与回程都被正确计数。"""
+    half_n = 120   # 4 s 去程 + 4 s 回程，各 4 次划水
+    frames = {}
+    for i in range(half_n * 2):
+        ti = i / FPS
+        if i < half_n:
+            x, heading = ti * 50.0, 1.0
+        else:
+            x, heading = (half_n / FPS) * 50.0 - (ti - half_n / FPS) * 50.0, -1.0
+        theta = np.pi / 2 + np.pi / 3 * np.sin(2 * np.pi * 1.0 * ti)
+        kpts = np.zeros((17, 2))
+        kpts[0] = (x, 0.0)
+        for sh, el, wr in ((5, 7, 9), (6, 8, 10)):
+            kpts[sh] = (x - heading * 1.0, 0.0)
+            kpts[el] = (x - heading * 0.5, 0.0)
+            kpts[wr] = kpts[el] + 2.0 * np.array([heading * np.cos(theta), np.sin(theta)])
+        frames[i] = (kpts, np.ones(17))
+    res = count_strokes({1: frames}, FPS, "freestyle", "wrist_x_head")[1]
+    # 左右各 ~8 次（折返过渡区允许少量偏差，总计应明显高于单趟的 8 次）
+    assert res["count"] >= 12, f"折返后回程漏计过多（仅 {res['count']} 次）"
 
 
 def test_compute_speed_constant_motion():

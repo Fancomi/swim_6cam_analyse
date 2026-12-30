@@ -165,8 +165,10 @@ $ curl "http://<ip>/ctrl/set?send_stream=Stream1"     # 换流：一条 HTTP，U
 
 ```bash
 CAM_BASE=192.168.3 CAM_MAP="cam1=101 cam2=102 cam3=103 cam4=104 cam5=105 cam6=106" \
-  bash scripts/cams.sh list > configs/cameras.txt
+  bash scripts/cams.sh list
 ```
+
+> `cams.sh list` 会直接写出 `configs/cameras.txt`（可通过 `CAM_LIST=...` 改路径）；不要再重定向 `> configs/cameras.txt`，否则 stdout 里的状态日志会把清单首行覆写坏。
 
 对应关系按**贴图实测**定，不要按 IP 尾数猜：`20260730` 那批 mesh 顺序是
 `cam3 cam2 cam1 cam4 cam5 cam6`（见 `CLAUDE.md`）。交付包里改

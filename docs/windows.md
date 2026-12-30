@@ -78,8 +78,8 @@ powershell.exe -NoProfile -Command "[System.Management.Automation.Language.Parse
    `dlopen("libnvcuvid.so")` 的 NVDEC 探测，已整段删除。探到 dll 也不代表能解本画布
    （宽 5002 > CUVID 的 4096 上限），判据本身是错的。
 2. **`windows.h` 的 `min`/`max` 宏**会打断 `std::max` 与 OpenCV 模板调用 ——
-   include 之前必须 `#define NOMINMAX`。现在全仓库只有 `cpp/src/proc.cpp` 一个 TU
-   include `windows.h`（子进程与管道都收在 `Proc` 里），其余文件不要再引它。
+   include 之前必须 `#define NOMINMAX`。目前涉及 `windows.h` 的 TU（`proc.cpp`、
+   `main.cpp`、`web.cpp`）都已按此顺序包裹，头文件（如 `proc.h`）一律不拉入 `windows.h`。
 3. **vcpkg 的 opencv4 没有 ffmpeg 特性** —— videoio 只剩 MSMF/DSHOW，而 MSMF 的 H.264
    编码器在 1080p/4K 能开，**在画布 5002×2102 直接 `isOpened()==false`**（读没问题，写不了）。
    所以 `Writer` 的回退（起 `ffmpeg` 子进程喂 rawvideo，`-c:v libx264 -preset veryfast -crf 23`）

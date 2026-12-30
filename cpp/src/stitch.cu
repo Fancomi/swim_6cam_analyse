@@ -89,9 +89,11 @@ __device__ __forceinline__ float3 sample_nv12(const uint8_t* luma, int lpitch,
     for (int i = 0; i < 2; ++i) {
       const float wx = i ? fx : 1.f - fx;
       const int px = xs[i], py = ys[j];
-      // chroma 平面半分辨率，两个分量交错存放 (U,V)
-      const uint8_t* uv = chroma + size_t(py >> 1) * cpitch + size_t(px >> 1) * 2;
-      const uchar3 c = nv12_to_bgr(luma[size_t(py) * lpitch + px], uv[0], uv[1]);
+      // chroma 平面半分辨率，两个分量交错存放 (U,V)；按 uchar2 一次只读缓存读取
+      const uchar2 uv = __ldg(reinterpret_cast<const uchar2*>(
+          chroma + size_t(py >> 1) * cpitch + size_t(px >> 1) * 2));
+      const uint8_t yv = __ldg(luma + size_t(py) * lpitch + px);
+      const uchar3 c = nv12_to_bgr(yv, uv.x, uv.y);
       const float k = wx * wy;
       acc.x += k * float(c.x);
       acc.y += k * float(c.y);
@@ -108,8 +110,8 @@ __device__ __forceinline__ float3 sample_nv12(const uint8_t* luma, int lpitch,
 // 把 mesh 顶点绕画布中心转 180° 后重烘表，但不必真去重烘 —— 该映射在整数网格上
 // 是精确双射，不引入重采样，两条路的画布逐字节相同。开销为零：读写次数与地址
 // 跨度都不变（同一 warp 内仍是连续 32 像素，只是方向相反），没有额外遍数。
-__global__ void stitch_kernel(const StitchLane* lanes, int n_lanes,
-                              uint8_t* canvas, int cw, int ch,
+__global__ void stitch_kernel(StitchParams params,
+                              uint8_t* __restrict__ canvas, int cw, int ch,
                               int src_w, int src_h, bool rot180) {
   const int x = blockIdx.x * blockDim.x + threadIdx.x;
   const int y = blockIdx.y * blockDim.y + threadIdx.y;
@@ -117,14 +119,15 @@ __global__ void stitch_kernel(const StitchLane* lanes, int n_lanes,
 
   float3 sum = make_float3(0.f, 0.f, 0.f);
   float  wsum = 0.f;
-  for (int i = 0; i < n_lanes; ++i) {
-    const StitchLane L = lanes[i];
+  for (int i = 0; i < params.n; ++i) {
+    const StitchLane& L = params.lanes[i];
     const int lx = x - L.bx, ly = y - L.by;
     if (lx < 0 || ly < 0 || lx >= L.bw || ly >= L.bh) continue;
     const size_t k = size_t(ly) * L.bw + size_t(lx);
-    const float wq = float(L.weight[k]) * (1.f / 65535.f);
-    if (wq <= 0.f) continue;             // bbox 内但未覆盖
-    const float2 c = L.coords[k];
+    const uint16_t raw_w = __ldg(L.weight + k);
+    if (raw_w == 0) continue;            // bbox 内但未覆盖，跳过浮点换算与 coords 读取
+    const float wq = float(raw_w) * (1.f / 65535.f);
+    const float2 c = __ldg(L.coords + k);
     const float3 v = sample_nv12(L.luma, L.luma_pitch, L.chroma, L.chroma_pitch,
                                  src_w, src_h, c.x, c.y);
     sum.x += wq * v.x;
@@ -151,13 +154,13 @@ __global__ void stitch_kernel(const StitchLane* lanes, int n_lanes,
 
 }  // namespace
 
-void launch_stitch(const StitchLane* lanes, int n_lanes, uint8_t* canvas,
+void launch_stitch(const StitchParams& params, uint8_t* canvas,
                    int canvas_w, int canvas_h, int src_w, int src_h,
                    bool rot180, cudaStream_t stream) {
   const dim3 block(32, 8);
   const dim3 grid((canvas_w + block.x - 1) / block.x,
                   (canvas_h + block.y - 1) / block.y);
-  stitch_kernel<<<grid, block, 0, stream>>>(lanes, n_lanes, canvas, canvas_w,
+  stitch_kernel<<<grid, block, 0, stream>>>(params, canvas, canvas_w,
                                             canvas_h, src_w, src_h, rot180);
 }
 

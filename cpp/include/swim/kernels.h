@@ -15,27 +15,32 @@
 
 namespace swim {
 
-/// 画布 letterbox 到方形 detect 输入的几何参数（CPU 侧算一次，供还原坐标用）。
+/// 画布 letterbox 到 detect 输入（支持方形与矩形，如 1280x544）的几何参数（CPU 侧算一次，供还原坐标用）。
 struct Letterbox {
   float scale = 1.f;   // 原图 -> 输入 的缩放
   int   pad_x = 0;     // 左侧填充（像素，输入坐标系）
   int   pad_y = 0;     // 顶部填充
 
-  static Letterbox make(int src_w, int src_h, int dst) {
+  static Letterbox make(int src_w, int src_h, int dst_w, int dst_h) {
     Letterbox lb;
-    lb.scale = static_cast<float>(dst) / (src_w > src_h ? src_w : src_h);
-    lb.pad_x = (dst - static_cast<int>(src_w * lb.scale + 0.5f)) / 2;
-    lb.pad_y = (dst - static_cast<int>(src_h * lb.scale + 0.5f)) / 2;
+    const float sx = static_cast<float>(dst_w) / static_cast<float>(src_w);
+    const float sy = static_cast<float>(dst_h) / static_cast<float>(src_h);
+    lb.scale = sx < sy ? sx : sy;
+    lb.pad_x = (dst_w - static_cast<int>(src_w * lb.scale + 0.5f)) / 2;
+    lb.pad_y = (dst_h - static_cast<int>(src_h * lb.scale + 0.5f)) / 2;
     return lb;
+  }
+  static Letterbox make(int src_w, int src_h, int dst) {
+    return make(src_w, src_h, dst, dst);
   }
   /// detect 输入坐标 -> 画布坐标
   __host__ __device__ float to_src_x(float x) const { return (x - pad_x) / scale; }
   __host__ __device__ float to_src_y(float y) const { return (y - pad_y) / scale; }
 };
 
-/// 1) BGR uint8 [h,w,3] -> RGB fp16 [1,3,dst,dst]，双线性 + letterbox（填充 114）。
+/// 1) BGR uint8 [h,w,3] -> RGB fp16 [1,3,dst_h,dst_w]，双线性 + letterbox（填充 114）。
 void launch_preprocess(const uint8_t* src, int src_w, int src_h,
-                       __half* dst, int dst_size, Letterbox lb,
+                       __half* dst, int dst_w, int dst_h, Letterbox lb,
                        cudaStream_t stream);
 
 /// 2) 按框裁切到 pose 输入。复刻 mmpose GetBBoxCenterScale + TopdownAffine：
@@ -76,5 +81,11 @@ void launch_filter_boxes(const float* det, int max_det, float conf_thr,
 /// （严格复刻 Python filter_contained_boxes 的顺序语义，含提前 break）。
 void launch_dedup_boxes(float* boxes_d, float* conf_d, int* count_d, int cap,
                         float thresh, cudaStream_t stream);
+
+/// 盒式区域平均下采样（BGR uint8 -> BGR uint8），用于纯 web 全景流在 GPU 侧
+/// 直接缩小后回传，避免回传整帧 31.5 MB 与 CPU 端缩放。
+void launch_downscale_bgr(const uint8_t* src, int src_w, int src_h,
+                          uint8_t* dst, int dst_w, int dst_h,
+                          cudaStream_t stream);
 
 }  // namespace swim

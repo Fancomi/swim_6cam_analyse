@@ -85,7 +85,13 @@ class StitchLut {
 /// 180°」严格等价 —— 该映射在整数网格上是精确双射，不引入任何重采样 —— 但定向
 /// 因此与 LUT 解耦：一份表两种定向都能跑，换定向不必重烘表、不必重启标定。
 /// 代价为零：读写次数与地址跨度都不变，没有额外遍数，也没有中间画布。
-void launch_stitch(const StitchLane* lanes, int n_lanes, uint8_t* canvas,
+/// 传给 stitch_kernel 的按值参数包（放入 CUDA 常量参数空间，免去每帧 H2D 拷贝与全局内存读）。
+struct StitchParams {
+  StitchLane lanes[kMaxLanes];
+  int        n = 0;
+};
+
+void launch_stitch(const StitchParams& params, uint8_t* canvas,
                    int canvas_w, int canvas_h, int src_w, int src_h,
                    bool rot180, cudaStream_t stream);
 
