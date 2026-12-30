@@ -216,17 +216,17 @@ else
       "$EXE" --input "$CANVAS" --models cpp/models --max-frames 1200
 
   else
-    # 基线三元组（RTX 4080 Laptop / data/20260730 与 20260730-4k-raw / 默认参数, v3 5k 1280x544）
+    # 基线三元组（RTX 4080 Laptop / data/20260730 与 20260730-4k-raw / 默认参数, v4 5.6k hardneg 1280x544）
     [[ $CPP -eq 1 ]] && {
-      baseline "画布 3000 帧      " "42795 43 1218" \
+      baseline "画布 3000 帧      " "42648 41 1203" \
         "$EXE" --input "$CANVAS" --models cpp/models --max-frames 3000 --show-fps
-      baseline "画布 3000 帧 rot180" "42618 49 1189" \
+      baseline "画布 3000 帧 rot180" "42663 34 1181" \
         "$EXE" --input "$CANVAS" --models cpp/models --max-frames 3000 --show-fps --rot180
     }
     [[ $STITCH -eq 1 ]] && {
-      baseline "六路 3000 帧      " "42880 55 1231" \
+      baseline "六路 3000 帧      " "42757 52 1208" \
         "$EXE" --cam-dir "$CAMS" --models cpp/models --max-frames 3000 --show-fps
-      baseline "六路 3000 帧 rot180" "42745 72 1213" \
+      baseline "六路 3000 帧 rot180" "42856 45 1229" \
         "$EXE" --cam-dir "$CAMS" --models cpp/models --max-frames 3000 --show-fps --rot180
     }
   fi

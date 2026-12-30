@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <iomanip>
@@ -169,7 +170,8 @@ void VideoWriter::close() {
     if (w_.isOpened()) w_.release();
     return;
   }
-  const int code = pipe_->close();
+  // 最长等待 120 秒收尾写完 moov（5 分钟分段通常只需 2~8 秒），防死锁编码器永久挂死退出流程
+  const int code = pipe_->close(120000);
   pipe_.reset();
   SWIM_CHECK(code == 0, "ffmpeg 编码进程退出码 " + std::to_string(code) +
                             "，视频可能不完整（已写 " +
@@ -180,10 +182,11 @@ void VideoWriter::close() {
 AutoRecorder::AutoRecorder(const RecordOptions& opt, int w, int h, double fps,
                            float ppm, float kpt_thr)
     : opt_(opt), w_(w), h_(h), fps_(fps > 0 ? fps : 30.0),
-      ppm_(ppm), kpt_thr_(kpt_thr) {
+      ppm_(ppm), kpt_thr_(kpt_thr),
+      frame_bytes_(size_t(std::max(0, w)) * size_t(std::max(0, h)) * 3) {
   auto_on_.store(opt_.enabled, std::memory_order_relaxed);
   fin_th_ = std::thread([this] { finalizer_loop(); });
-  sync_status();
+  rec_th_ = std::thread([this] { writer_loop(); });
 }
 
 AutoRecorder::~AutoRecorder() {
@@ -209,92 +212,268 @@ void AutoRecorder::set_auto_enabled(bool on) {
 }
 
 std::string AutoRecorder::status_json() const {
-  std::lock_guard<std::mutex> lk(mu_);
-  return cached_status_;
-}
-
-void AutoRecorder::sync_status() {
+  StatusSnap s;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    s = snap_;
+  }
   const bool aon = auto_on_.load(std::memory_order_relaxed);
-  const char* state = active_ ? "recording" : (aon ? "armed" : "idle");
-  const double dur = rec_frames_ / fps_;
-  const double run_dur = active_ ? ((run_frame_offset_ + rec_frames_) / fps_) : 0.0;
-  const double grace_rem = (active_ && !manual_ && below_sec_ > 0.0)
-                               ? std::max(0.0, opt_.grace_sec - below_sec_)
+  const bool active = s.logical_active || s.writer_active;
+  const char* state = s.recovering ? "recovering"
+                    : active       ? "recording"
+                    : aon          ? "armed"
+                                   : "idle";
+  const double dur = s.rec_frames / fps_;
+  const double run_dur = active ? ((s.run_frame_offset + s.rec_frames) / fps_) : 0.0;
+  const double grace_rem = (s.logical_active && !s.manual && s.below_sec > 0.0)
+                               ? std::max(0.0, opt_.grace_sec - s.below_sec)
                                : -1.0;
-  char buf[768];
+  char buf[1280];
   snprintf(buf, sizeof buf,
            "{\"state\":\"%s\",\"recording\":%s,\"auto\":%s,\"manual\":%s,"
+           "\"healthy\":%s,\"recovering\":%s,"
            "\"session_id\":\"%s\",\"run_id\":\"%s\",\"segment_index\":%d,"
            "\"segment_sec\":%.0f,\"frames\":%lld,\"duration_sec\":%.2f,"
            "\"run_duration_sec\":%.2f,\"n_real\":%d,\"min_persons\":%d,"
-           "\"grace_sec\":%.1f,\"below_sec\":%.2f,\"grace_remaining\":%.2f,\"completed\":%d}",
-           state, active_ ? "true" : "false", aon ? "true" : "false",
-           manual_ ? "true" : "false", json_escape(sid_).c_str(),
-           json_escape(active_ ? run_id_ : "").c_str(),
-           active_ ? seg_index_ : 0, opt_.segment_sec,
-           static_cast<long long>(rec_frames_), dur, run_dur, last_n_real_,
-           opt_.min_persons, opt_.grace_sec, below_sec_, grace_rem,
-           completed_.load(std::memory_order_relaxed));
-  std::lock_guard<std::mutex> lk(mu_);
-  cached_status_ = buf;
+           "\"grace_sec\":%.1f,\"below_sec\":%.2f,\"grace_remaining\":%.2f,"
+           "\"completed\":%d,\"queue_depth\":%zu,\"queue_cap\":%zu,"
+           "\"dropped_frames\":%lld,\"restarts\":%lld,\"disk_free_gb\":%.2f,"
+           "\"last_error\":\"%s\"}",
+           state, active ? "true" : "false", aon ? "true" : "false",
+           s.manual ? "true" : "false",
+           s.healthy ? "true" : "false", s.recovering ? "true" : "false",
+           json_escape(s.sid).c_str(),
+           json_escape(active ? s.run_id : "").c_str(),
+           active ? s.seg_index : 0, opt_.segment_sec,
+           static_cast<long long>(s.rec_frames), dur, run_dur, s.n_real,
+           opt_.min_persons, opt_.grace_sec, s.below_sec, grace_rem,
+           completed_.load(std::memory_order_relaxed),
+           queue_depth_.load(std::memory_order_relaxed), kRecQueueCap,
+           static_cast<long long>(dropped_frames_.load(std::memory_order_relaxed)),
+           static_cast<long long>(restarts_.load(std::memory_order_relaxed)),
+           s.disk_free_gb,
+           json_escape(s.last_error).c_str());
+  return buf;
 }
 
-void AutoRecorder::start_session(const char* trigger, const std::string& pre_sid,
-                                 bool continue_run) {
+void AutoRecorder::update_writer_snap() {
+  std::lock_guard<std::mutex> lk(mu_);
+  snap_.writer_active    = session_open_;
+  snap_.healthy          = writer_healthy_;
+  snap_.recovering       = recovering_;
+  snap_.sid              = sid_;
+  snap_.run_id           = run_id_;
+  snap_.seg_index        = seg_index_;
+  snap_.rec_frames       = rec_frames_;
+  snap_.run_frame_offset = run_frame_offset_;
+  snap_.disk_free_gb     = disk_free_gb_;
+  snap_.last_error       = last_error_;
+}
+
+void AutoRecorder::enqueue_control(RecItem::Kind kind, const char* text) {
+  RecItem item;
+  item.kind = kind;
+  item.text = text ? text : "";
+  {
+    std::lock_guard<std::mutex> lk(rec_mu_);
+    rec_q_.push_back(std::move(item));
+  }
+  rec_cv_.notify_one();
+}
+
+bool AutoRecorder::enqueue_frame(const FrameResult& fr, const StatsBoard& board) {
+  if (!fr.bgr || fr.w != w_ || fr.h != h_ || frame_bytes_ == 0) return false;
+
+  std::vector<uint8_t> buf;
+  {
+    std::lock_guard<std::mutex> lk(rec_mu_);
+    if (queued_frames_ >= kRecQueueCap) {
+      const int64_t dropped = dropped_frames_.fetch_add(1, std::memory_order_relaxed) + 1;
+      const double now = now_ms();
+      if (now - last_drop_log_ms_ >= 5000.0) {
+        last_drop_log_ms_ = now;
+        printf("\n[Record] 写盘缓冲已满(%zu/%zu)，已成对跳过 %lld 帧（主分析与看板不受影响，音画与分析仍严格 1:1 对齐）\n",
+               queued_frames_, kRecQueueCap, static_cast<long long>(dropped));
+        fflush(stdout);
+      }
+      return false;
+    }
+    if (!free_bufs_.empty()) {
+      buf = std::move(free_bufs_.back());
+      free_bufs_.pop_back();
+    }
+  }
+
+  // 在锁外完成整帧拷贝与分析快照，彻底不阻塞写盘线程与主分析线程
+  buf.resize(frame_bytes_);
+  std::memcpy(buf.data(), fr.bgr, frame_bytes_);
+
+  RecItem item;
+  item.kind      = RecItem::Kind::Frame;
+  item.src_frame = fr.index;
+  item.ts_ms     = epoch_ms();
+  item.n_real    = board.now_real();
+  item.bgr       = std::move(buf);
+  item.persons.reserve(fr.persons.size());
+  for (const auto& p : fr.persons) {
+    RecPerson rp;
+    rp.track_id = p.track_id;
+    board.display_no(p.track_id, rp.lane, rp.slot);
+    rp.lost    = p.lost;
+    rp.x1      = p.x1;
+    rp.y1      = p.y1;
+    rp.x2      = p.x2;
+    rp.y2      = p.y2;
+    rp.conf    = p.conf;
+    rp.strokes = p.strokes;
+    rp.speed   = p.speed;
+    rp.kpts    = p.kpts;
+    rp.scores  = p.scores;
+    item.persons.push_back(rp);
+  }
+
+  {
+    std::lock_guard<std::mutex> lk(rec_mu_);
+    if (queued_frames_ >= kRecQueueCap) {
+      if (free_bufs_.size() < kRecQueueCap + 2) free_bufs_.push_back(std::move(item.bgr));
+      dropped_frames_.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
+    rec_q_.push_back(std::move(item));
+    ++queued_frames_;
+    queue_depth_.store(queued_frames_, std::memory_order_relaxed);
+  }
+  rec_cv_.notify_one();
+  return true;
+}
+
+void AutoRecorder::recycle_buf(std::vector<uint8_t>&& buf) {
+  if (buf.empty()) return;
+  std::lock_guard<std::mutex> lk(rec_mu_);
+  if (want_recording_ && free_bufs_.size() < kRecQueueCap + 2) {
+    free_bufs_.push_back(std::move(buf));
+  }
+}
+
+bool AutoRecorder::try_open_session(const char* trigger, const std::string& pre_sid,
+                                    bool continue_run) {
   namespace fs = std::filesystem;
-  fs::create_directories(opt_.dir);
-  sid_ = pre_sid.empty() ? make_session_id(opt_.dir, last_sid_) : pre_sid;
-  last_sid_ = sid_;
-  sess_dir_ = (fs::path(opt_.dir) / sid_).string();
-  fs::create_directories(sess_dir_);
-  trigger_ = trigger;
-  started_ms_ = epoch_ms();
-  rec_frames_ = 0;
-  first_src_frame_ = -1;
-  last_src_frame_ = -1;
-  tracks_.clear();
+  std::string new_dir;
+  try {
+    fs::create_directories(opt_.dir);
+    std::error_code sp_ec;
+    const auto sp = fs::space(opt_.dir, sp_ec);
+    if (!sp_ec) {
+      disk_free_gb_ = double(sp.available) / (1024.0 * 1024.0 * 1024.0);
+      if (sp.available < kMinFreeBytes) {
+        writer_healthy_ = false;
+        recovering_     = true;
+        char ebuf[192];
+        snprintf(ebuf, sizeof ebuf,
+                 "磁盘剩余空间不足 2GB（当前仅剩 %.2f GB），已暂停录制待空间释放后自动恢复",
+                 disk_free_gb_);
+        last_error_     = ebuf;
+        retry_after_ms_ = now_ms() + 10000.0;
+        printf("\n[Record] %s（不影响实时分析与看板）\n", last_error_.c_str());
+        fflush(stdout);
+        update_writer_snap();
+        return false;
+      }
+    }
 
-  if (!continue_run) {
-    run_id_ = sid_;
-    seg_index_ = 1;
-    prev_sid_.clear();
-    run_frame_offset_ = 0;
-    below_sec_ = 0.0;
+    sid_ = pre_sid.empty() ? make_session_id(opt_.dir, last_sid_) : pre_sid;
+    last_sid_ = sid_;
+    new_dir = (fs::path(opt_.dir) / sid_).string();
+    sess_dir_ = new_dir;
+    fs::create_directories(sess_dir_);
+    trigger_ = trigger ? trigger : "auto";
+    started_ms_ = epoch_ms();
+    rec_frames_ = 0;
+    first_src_frame_ = -1;
+    last_src_frame_ = -1;
+    tracks_.clear();
+
+    if (!continue_run) {
+      run_id_ = sid_;
+      seg_index_ = 1;
+      prev_sid_.clear();
+      run_frame_offset_ = 0;
+    }
+
+    const std::string video_path    = (fs::path(sess_dir_) / "video.mp4").string();
+    const std::string playback_path = (fs::path(sess_dir_) / "playback.mp4").string();
+    const std::string jsonl_path    = (fs::path(sess_dir_) / "analysis.jsonl").string();
+
+    try {
+      writer_ = std::make_unique<VideoWriter>(video_path, w_, h_, fps_, opt_.bitrate_mbps, playback_path);
+    } catch (const std::exception& dual_err) {
+      // 双流（原画 + 2560p 代理）失败时自动降级单流原画录制，绝不因代理编码拖垮归档录制
+      fprintf(stderr, "\n[Record] 双流编码启动失败（%s），自动降级单流原画录制\n", dual_err.what());
+      fflush(stderr);
+      writer_ = std::make_unique<VideoWriter>(video_path, w_, h_, fps_, opt_.bitrate_mbps, "");
+    }
+
+    jsonl_.open(jsonl_path, std::ios::binary | std::ios::trunc);
+    SWIM_CHECK(jsonl_.good(), "无法创建分析对齐文件 " + jsonl_path);
+
+    session_open_   = true;
+    writer_healthy_ = true;
+    recovering_     = false;
+    backoff_ms_     = 2000;
+    last_error_.clear();
+    if (continue_run) {
+      printf("\n[Record] 无缝续录 %s（场次 %s 第 %d 段，延续轨迹与统计，原分辨率 %dx%d H.264 限 %dM）\n",
+             sid_.c_str(), run_id_.c_str(), seg_index_, w_, h_, opt_.bitrate_mbps);
+    } else {
+      int cur_n = 0;
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        cur_n = snap_.n_real;
+      }
+      printf("\n[Record] 开始录制 %s（触发=%s，人数=%d/%d，容错=%.0fs，分段=%.0fs，原分辨率 %dx%d H.264 限 %dM）\n",
+             sid_.c_str(), trigger_.c_str(), cur_n, opt_.min_persons, opt_.grace_sec,
+             opt_.segment_sec, w_, h_, opt_.bitrate_mbps);
+    }
+    fflush(stdout);
+    update_writer_snap();
+    return true;
+  } catch (const std::exception& e) {
+    writer_.reset();
+    if (jsonl_.is_open()) jsonl_.close();
+    if (!new_dir.empty()) {
+      std::error_code ec;
+      fs::remove_all(new_dir, ec);
+    }
+    sid_.clear();
+    sess_dir_.clear();
+    session_open_   = false;
+    writer_healthy_ = false;
+    recovering_     = true;
+    last_error_     = e.what();
+    restarts_.fetch_add(1, std::memory_order_relaxed);
+    retry_after_ms_ = now_ms() + double(backoff_ms_);
+    backoff_ms_     = std::min(backoff_ms_ * 2, 30000);
+    fprintf(stderr, "\n[Record] 启动录制分段失败（将在 %.0fs 后自动重试，不影响实时分析）: %s\n",
+            (retry_after_ms_ - now_ms()) / 1000.0, e.what());
+    fflush(stderr);
+    update_writer_snap();
+    return false;
   }
-
-  const std::string video_path    = (fs::path(sess_dir_) / "video.mp4").string();
-  const std::string playback_path = (fs::path(sess_dir_) / "playback.mp4").string();
-  const std::string jsonl_path    = (fs::path(sess_dir_) / "analysis.jsonl").string();
-  writer_ = std::make_unique<VideoWriter>(video_path, w_, h_, fps_, opt_.bitrate_mbps, playback_path);
-  jsonl_.open(jsonl_path, std::ios::binary | std::ios::trunc);
-  SWIM_CHECK(jsonl_.good(), "无法创建分析对齐文件 " + jsonl_path);
-
-  active_ = true;
-  recording_.store(true, std::memory_order_relaxed);
-  need_full_.store(true, std::memory_order_relaxed);
-  if (continue_run) {
-    printf("\n[Record] 无缝续录 %s（场次 %s 第 %d 段，延续轨迹与统计，原分辨率 %dx%d H.264 限 %dM）\n",
-           sid_.c_str(), run_id_.c_str(), seg_index_, w_, h_, opt_.bitrate_mbps);
-  } else {
-    printf("\n[Record] 开始录制 %s（触发=%s，人数=%d/%d，容错=%.0fs，分段=%.0fs，原分辨率 %dx%d H.264 限 %dM）\n",
-           sid_.c_str(), trigger, last_n_real_, opt_.min_persons, opt_.grace_sec,
-           opt_.segment_sec, w_, h_, opt_.bitrate_mbps);
-  }
-  fflush(stdout);
 }
 
 void AutoRecorder::enqueue_close(const char* reason, const std::string& next_sid,
-                                 bool is_final) {
+                                 bool is_final, bool faulted) {
   PendingClose job;
   job.sid              = std::move(sid_);
   job.dir              = std::move(sess_dir_);
   job.trigger          = trigger_;
-  job.reason           = reason;
+  job.reason           = reason ? reason : "";
   job.run_id           = run_id_;
   job.segment_index    = seg_index_;
   job.prev_sid         = prev_sid_;
   job.next_sid         = next_sid;
   job.is_final         = is_final;
+  job.faulted          = faulted;
   job.started_ms       = started_ms_;
   job.ended_ms         = epoch_ms();
   job.n_frames         = rec_frames_;
@@ -305,11 +484,12 @@ void AutoRecorder::enqueue_close(const char* reason, const std::string& next_sid
   job.jsonl            = std::move(jsonl_);
   job.tracks           = std::move(tracks_);
 
+  session_open_    = false;
   sid_.clear();
   sess_dir_.clear();
-  rec_frames_ = 0;
+  rec_frames_      = 0;
   first_src_frame_ = -1;
-  last_src_frame_ = -1;
+  last_src_frame_  = -1;
   tracks_.clear();
 
   {
@@ -317,39 +497,125 @@ void AutoRecorder::enqueue_close(const char* reason, const std::string& next_sid
     fin_q_.push_back(std::move(job));
   }
   fin_cv_.notify_one();
+  update_writer_snap();
 }
 
-void AutoRecorder::stop_session(const char* reason) {
-  if (!active_) return;
-  active_ = false;
-  manual_ = false;
-  above_sec_ = 0.0;
-  below_sec_ = 0.0;
-  recording_.store(false, std::memory_order_relaxed);
-  need_full_.store(false, std::memory_order_relaxed);
-
-  enqueue_close(reason, "", /*is_final=*/true);
-  run_id_.clear();
-  prev_sid_.clear();
-  seg_index_ = 1;
-  run_frame_offset_ = 0;
-  sync_status();
+void AutoRecorder::handle_write_error(const std::string& err) {
+  restarts_.fetch_add(1, std::memory_order_relaxed);
+  writer_healthy_ = false;
+  recovering_     = true;
+  last_error_     = err;
+  retry_after_ms_ = now_ms() + double(backoff_ms_);
+  backoff_ms_     = std::min(backoff_ms_ * 2, 30000);
+  fprintf(stderr, "\n[Record] 写盘异常（隔离当前受损分段，%.0fs 后自动重建新分段，主分析与看板不受影响）: %s\n",
+          (retry_after_ms_ - now_ms()) / 1000.0, err.c_str());
+  fflush(stderr);
+  if (session_open_) {
+    const int64_t prev_frames = rec_frames_;
+    // 受损分段会被后台封口线程清理，因此不更新 prev_sid_ 指向它（避免回放"上一段"指向已删目录）
+    enqueue_close("write_error", "", /*is_final=*/false, /*faulted=*/true);
+    if (!run_id_.empty()) {
+      ++seg_index_;
+      run_frame_offset_ += prev_frames;
+    }
+  }
+  update_writer_snap();
 }
 
 void AutoRecorder::rollover_session() {
-  if (!active_) return;
-  const std::string old_sid = sid_;
-  const int64_t prev_frames = rec_frames_;
-  const std::string next_sid = make_session_id(opt_.dir, last_sid_);
+  if (!session_open_) return;
+  try {
+    const std::string old_sid = sid_;
+    const int64_t prev_frames = rec_frames_;
+    const std::string next_sid = make_session_id(opt_.dir, last_sid_);
 
-  // 立即把旧段转交后台线程封口（<1ms），主线程立刻续开下一段，彻底消除跨段卡顿与丢帧
-  enqueue_close("segment_rollover", next_sid, /*is_final=*/false);
+    // 立即把旧段转交后台封口线程（<1ms），写盘线程立刻续开下一段
+    enqueue_close("segment_rollover", next_sid, /*is_final=*/false, /*faulted=*/false);
 
-  prev_sid_ = old_sid;
-  ++seg_index_;
-  run_frame_offset_ += prev_frames;
-  start_session(trigger_.c_str(), next_sid, /*continue_run=*/true);
-  sync_status();
+    prev_sid_ = old_sid;
+    ++seg_index_;
+    run_frame_offset_ += prev_frames;
+    try_open_session(trigger_.c_str(), next_sid, /*continue_run=*/true);
+  } catch (const std::exception& e) {
+    handle_write_error(std::string("分段切换异常: ") + e.what());
+  }
+}
+
+void AutoRecorder::writer_loop() {
+  for (;;) {
+    RecItem item;
+    {
+      std::unique_lock<std::mutex> lk(rec_mu_);
+      rec_cv_.wait(lk, [this] { return !rec_q_.empty() || rec_stop_; });
+      if (rec_q_.empty() && rec_stop_) break;
+      item = std::move(rec_q_.front());
+      rec_q_.pop_front();
+      if (item.kind == RecItem::Kind::Frame && queued_frames_ > 0) {
+        --queued_frames_;
+        queue_depth_.store(queued_frames_, std::memory_order_relaxed);
+      }
+    }
+
+    try {
+      if (item.kind == RecItem::Kind::Start) {
+        want_recording_ = true;
+        backoff_ms_     = 2000;
+        retry_after_ms_ = 0.0;
+        if (!session_open_) {
+          try_open_session(item.text.c_str(), "", /*continue_run=*/false);
+        }
+      } else if (item.kind == RecItem::Kind::Stop) {
+        want_recording_ = false;
+        recovering_     = false;
+        if (session_open_) {
+          enqueue_close(item.text.c_str(), "", /*is_final=*/true, /*faulted=*/false);
+        }
+        run_id_.clear();
+        prev_sid_.clear();
+        seg_index_        = 1;
+        run_frame_offset_ = 0;
+        update_writer_snap();
+        // 待机时释放缓冲池，避免空闲期常驻几百 MB 内存
+        std::lock_guard<std::mutex> lk(rec_mu_);
+        free_bufs_.clear();
+      } else if (item.kind == RecItem::Kind::Frame) {
+        struct BufReturn {
+          AutoRecorder* self;
+          std::vector<uint8_t>* buf;
+          ~BufReturn() { self->recycle_buf(std::move(*buf)); }
+        } guard{this, &item.bgr};
+
+        if (!want_recording_) continue;
+        if (!session_open_) {
+          if (now_ms() < retry_after_ms_) {
+            dropped_frames_.fetch_add(1, std::memory_order_relaxed);
+            continue;
+          }
+          if (!try_open_session(trigger_.c_str(), "", /*continue_run=*/!run_id_.empty())) {
+            dropped_frames_.fetch_add(1, std::memory_order_relaxed);
+            continue;
+          }
+        }
+        try {
+          write_aligned_frame(item);
+          if (opt_.segment_sec > 0.0 && (rec_frames_ / fps_) >= opt_.segment_sec) {
+            rollover_session();
+          }
+        } catch (const std::exception& e) {
+          handle_write_error(e.what());
+        }
+      }
+    } catch (const std::exception& e) {
+      handle_write_error(e.what());
+    } catch (...) {
+      handle_write_error("录制写盘线程发生未知异常");
+    }
+  }
+
+  // 兜底：若队列抽干时仍有未关分段，安全收尾
+  if (session_open_) {
+    enqueue_close("shutdown", "", /*is_final=*/true, /*faulted=*/false);
+  }
 }
 
 void AutoRecorder::finalizer_loop() {
@@ -382,19 +648,36 @@ void AutoRecorder::finalizer_loop() {
 
 void AutoRecorder::finalize_one(PendingClose&& job) {
   namespace fs = std::filesystem;
+  bool jsonl_ok = true;
   if (job.jsonl.is_open()) {
     job.jsonl.flush();
+    jsonl_ok = job.jsonl.good();
     job.jsonl.close();
   }
+  bool video_ok = true;
+  std::string close_err;
   if (job.writer) {
-    job.writer->close();
+    try {
+      job.writer->close();
+    } catch (const std::exception& e) {
+      video_ok = false;
+      close_err = e.what();
+    }
     job.writer.reset();
   }
 
-  if (job.n_frames <= 0) {
+  if (job.n_frames <= 0 || job.faulted || !video_ok || !jsonl_ok) {
+    // 写入异常或空分段：清理不完整/缺 moov 的损坏目录，避免回放卡死、COS 上传坏文件或泄漏磁盘空间
     std::error_code ec;
     fs::remove_all(job.dir, ec);
-    printf("\n[Record] 取消空录制 %s（%s）\n", job.sid.c_str(), job.reason.c_str());
+    if (job.n_frames <= 0) {
+      printf("\n[Record] 取消空录制 %s（%s）\n", job.sid.c_str(), job.reason.c_str());
+    } else {
+      fprintf(stderr, "\n[Record] 已隔离并清理受损分段 %s（原因=%s%s%s），不触发坏文件上传\n",
+              job.sid.c_str(), job.reason.c_str(),
+              close_err.empty() ? "" : ", ", close_err.c_str());
+      fflush(stderr);
+    }
     fflush(stdout);
     return;
   }
@@ -487,33 +770,26 @@ void AutoRecorder::finalize_one(PendingClose&& job) {
   fflush(stdout);
 }
 
-void AutoRecorder::write_aligned_frame(const FrameResult& fr,
-                                       const StatsBoard& board) {
-  // 必须拿到完整原分辨率画布才写帧，保证 video.mp4 与 analysis.jsonl 帧号 1:1 严格对齐
-  if (!fr.bgr || fr.w != w_ || fr.h != h_) return;
-  const cv::Mat img(fr.h, fr.w, CV_8UC3, const_cast<uint8_t*>(fr.bgr));
+void AutoRecorder::write_aligned_frame(const RecItem& item) {
+  if (item.bgr.size() != frame_bytes_) return;
+  const cv::Mat img(h_, w_, CV_8UC3, const_cast<uint8_t*>(item.bgr.data()));
   writer_->write(img);
 
-  const int64_t ridx = rec_frames_++;
-  if (first_src_frame_ < 0) first_src_frame_ = fr.index;
-  last_src_frame_ = fr.index;
+  const int64_t ridx = rec_frames_;
   const int64_t run_idx = run_frame_offset_ + ridx;
-  const int64_t ts = epoch_ms();
   char head[320];
   snprintf(head, sizeof head,
            "{\"rec_frame\":%lld,\"run_frame\":%lld,\"src_frame\":%lld,\"epoch_ms\":%lld,"
            "\"elapsed_s\":%.3f,\"run_elapsed_s\":%.3f,\"n_real\":%d,\"persons\":[",
            static_cast<long long>(ridx), static_cast<long long>(run_idx),
-           static_cast<long long>(fr.index), static_cast<long long>(ts),
-           ridx / fps_, run_idx / fps_, board.now_real());
+           static_cast<long long>(item.src_frame), static_cast<long long>(item.ts_ms),
+           ridx / fps_, run_idx / fps_, item.n_real);
   std::string line = head;
-  line.reserve(512 + fr.persons.size() * 480);
+  line.reserve(512 + item.persons.size() * 480);
 
   bool first_p = true;
   char buf[256];
-  for (const auto& p : fr.persons) {
-    int lane = 0, slot = 0;
-    board.display_no(p.track_id, lane, slot);
+  for (const auto& p : item.persons) {
     if (p.lost == 0) {
       auto& tr = tracks_[p.track_id];
       if (tr.frames == 0) tr.strokes_start = p.strokes;
@@ -522,7 +798,7 @@ void AutoRecorder::write_aligned_frame(const FrameResult& fr,
         tr.last_speed = p.speed;
         if (p.speed > tr.vmax) tr.vmax = p.speed;
       }
-      if (slot > 0) { tr.lane = lane; tr.slot = slot; }
+      if (p.slot > 0) { tr.lane = p.lane; tr.slot = p.slot; }
       ++tr.frames;
     }
     if (!first_p) line.push_back(',');
@@ -532,14 +808,14 @@ void AutoRecorder::write_aligned_frame(const FrameResult& fr,
                "{\"id\":%d,\"lane\":%d,\"slot\":%d,\"lost\":%d,"
                "\"box\":[%.1f,%.1f,%.1f,%.1f],\"conf\":%.3f,"
                "\"strokes\":%d,\"speed\":%.3f,\"kpts\":[",
-               p.track_id, lane, slot, p.lost,
+               p.track_id, p.lane, p.slot, p.lost,
                p.x1, p.y1, p.x2, p.y2, p.conf, p.strokes, p.speed);
     } else {
       snprintf(buf, sizeof buf,
                "{\"id\":%d,\"lane\":%d,\"slot\":%d,\"lost\":%d,"
                "\"box\":[%.1f,%.1f,%.1f,%.1f],\"conf\":%.3f,"
                "\"strokes\":%d,\"speed\":null,\"kpts\":[",
-               p.track_id, lane, slot, p.lost,
+               p.track_id, p.lane, p.slot, p.lost,
                p.x1, p.y1, p.x2, p.y2, p.conf, p.strokes);
     }
     line += buf;
@@ -553,75 +829,139 @@ void AutoRecorder::write_aligned_frame(const FrameResult& fr,
   }
   line += "]}\n";
   jsonl_.write(line.data(), std::streamsize(line.size()));
+  SWIM_CHECK(jsonl_.good(), "写入 analysis.jsonl 失败（磁盘可能已满或权限不足）");
+
+  ++rec_frames_;
+  if (first_src_frame_ < 0) first_src_frame_ = item.src_frame;
+  last_src_frame_ = item.src_frame;
+  // 每 15 帧或首帧刷新一次轻量快照（避免每秒 30 次争锁）
+  if (rec_frames_ == 1 || (rec_frames_ % 15) == 0) update_writer_snap();
 }
 
-void AutoRecorder::on_frame(const FrameResult& fr, const StatsBoard& board) {
-  const double dt = 1.0 / fps_;
-  last_n_real_ = board.now_real();
-  const bool aon = auto_on_.load(std::memory_order_acquire);
+void AutoRecorder::on_frame(const FrameResult& fr, const StatsBoard& board) noexcept {
+  try {
+    const double dt = 1.0 / fps_;
+    // 自动录制人数门控：只统计真检出(lost==0)且具备起码有效人体关键点的目标，
+    // 彻底屏蔽关灯空池天窗反光/水线等 0 关键点静态误检触发录制（不影响画面叠加与统计）。
+    int n_trigger = 0;
+    for (const auto& p : fr.persons) {
+      if (p.lost != 0) continue;
+      int valid_kpts = 0;
+      for (int k = 0; k < kNumKpts; ++k) {
+        if (p.scores[k] >= kpt_thr_) ++valid_kpts;
+      }
+      if (valid_kpts >= opt_.min_valid_kpts) ++n_trigger;
+    }
+    last_n_real_ = n_trigger;
+    const bool aon = auto_on_.load(std::memory_order_acquire);
 
-  // 先处理网页端手动启停命令
-  const int cmd = pending_cmd_.exchange(0, std::memory_order_acq_rel);
-  if (cmd == 1 && !active_) {
-    manual_ = true;
-    start_session("manual");
-  } else if (cmd == 2 && active_) {
-    stop_session("manual_stop");
-  }
+    // 先处理网页端手动启停命令
+    const int cmd = pending_cmd_.exchange(0, std::memory_order_acq_rel);
+    if (cmd == 1 && !logical_active_) {
+      logical_active_ = true;
+      manual_         = true;
+      below_sec_      = 0.0;
+      recording_.store(true, std::memory_order_relaxed);
+      need_full_.store(true, std::memory_order_relaxed);
+      enqueue_control(RecItem::Kind::Start, "manual");
+    } else if (cmd == 2 && logical_active_) {
+      logical_active_ = false;
+      manual_         = false;
+      above_sec_      = 0.0;
+      below_sec_      = 0.0;
+      recording_.store(false, std::memory_order_relaxed);
+      need_full_.store(false, std::memory_order_relaxed);
+      enqueue_control(RecItem::Kind::Stop, "manual_stop");
+    }
 
-  if (active_) {
-    write_aligned_frame(fr, board);
-    bool stopped = false;
-    if (!manual_) {
-      if (!aon) {
-        stop_session("auto_disabled");
-        stopped = true;
-      } else if (last_n_real_ >= opt_.min_persons) {
-        below_sec_ = 0.0;
-      } else {
-        below_sec_ += dt;
-        if (below_sec_ >= opt_.grace_sec) {
-          stop_session("below_threshold_grace_expired");
-          stopped = true;
+    if (logical_active_) {
+      enqueue_frame(fr, board);
+      if (!manual_) {
+        if (!aon) {
+          logical_active_ = false;
+          above_sec_      = 0.0;
+          below_sec_      = 0.0;
+          recording_.store(false, std::memory_order_relaxed);
+          need_full_.store(false, std::memory_order_relaxed);
+          enqueue_control(RecItem::Kind::Stop, "auto_disabled");
+        } else if (last_n_real_ >= opt_.min_persons) {
+          below_sec_ = 0.0;
+        } else {
+          below_sec_ += dt;
+          if (below_sec_ >= opt_.grace_sec) {
+            logical_active_ = false;
+            above_sec_      = 0.0;
+            below_sec_      = 0.0;
+            recording_.store(false, std::memory_order_relaxed);
+            need_full_.store(false, std::memory_order_relaxed);
+            enqueue_control(RecItem::Kind::Stop, "below_threshold_grace_expired");
+          }
         }
       }
-    }
-    // 满 5 分钟（默认 300s）异步无缝切段：仅当未停录时切，保留容错计时与轨迹/统计完全连贯
-    if (!stopped && active_ && opt_.segment_sec > 0.0 &&
-        (rec_frames_ / fps_) >= opt_.segment_sec) {
-      rollover_session();
-    }
-  } else if (aon) {
-    if (last_n_real_ >= opt_.min_persons) {
-      // 刚达到人数即提前请求原分辨率帧，待确认期满时零丢帧无缝开录
-      need_full_.store(true, std::memory_order_relaxed);
-      above_sec_ += dt;
-      if (above_sec_ >= opt_.start_confirm_sec) {
-        manual_ = false;
-        start_session("auto");
-        write_aligned_frame(fr, board);
+    } else if (aon) {
+      if (last_n_real_ >= opt_.min_persons) {
+        // 刚达到人数即提前请求原分辨率帧，待确认期满时零丢帧无缝开录
+        need_full_.store(true, std::memory_order_relaxed);
+        above_sec_ += dt;
+        if (above_sec_ >= opt_.start_confirm_sec) {
+          logical_active_ = true;
+          manual_         = false;
+          below_sec_      = 0.0;
+          recording_.store(true, std::memory_order_relaxed);
+          enqueue_control(RecItem::Kind::Start, "auto");
+          enqueue_frame(fr, board);
+        }
+      } else {
+        above_sec_ = 0.0;
+        need_full_.store(false, std::memory_order_relaxed);
       }
     } else {
       above_sec_ = 0.0;
       need_full_.store(false, std::memory_order_relaxed);
     }
-  } else {
-    above_sec_ = 0.0;
-    need_full_.store(false, std::memory_order_relaxed);
-  }
 
-  sync_status();
+    // 更新状态机快照供 /api/record 与 /api/health 按需读取
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      snap_.logical_active = logical_active_;
+      snap_.manual         = manual_;
+      snap_.n_real         = last_n_real_;
+      snap_.below_sec      = below_sec_;
+    }
+  } catch (const std::exception& e) {
+    fprintf(stderr, "\n[Record] 状态机异常（已隔离，不影响实时分析）: %s\n", e.what());
+    fflush(stderr);
+  } catch (...) {
+  }
 }
 
 void AutoRecorder::finish() {
-  if (active_) stop_session("shutdown");
+  if (finished_.exchange(true, std::memory_order_acq_rel)) return;
+  if (logical_active_) {
+    logical_active_ = false;
+    manual_         = false;
+    recording_.store(false, std::memory_order_relaxed);
+    need_full_.store(false, std::memory_order_relaxed);
+    enqueue_control(RecItem::Kind::Stop, "shutdown");
+  }
+  {
+    std::lock_guard<std::mutex> lk(rec_mu_);
+    rec_stop_ = true;
+  }
+  rec_cv_.notify_all();
+  if (rec_th_.joinable()) rec_th_.join();
+
   {
     std::lock_guard<std::mutex> lk(fin_mu_);
     fin_stop_ = true;
   }
   fin_cv_.notify_all();
   if (fin_th_.joinable()) fin_th_.join();
-  sync_status();
+
+  std::lock_guard<std::mutex> lk(mu_);
+  snap_.logical_active = false;
+  snap_.writer_active  = false;
+  snap_.recovering     = false;
 }
 
 }  // namespace swim
