@@ -37,8 +37,10 @@ class VideoWriter {
  public:
   /// max_bitrate_mbps > 0 时启用 VBR 码率上限（如 25 -> -maxrate 25M -bufsize 50M），
   /// 防止泳池高频水波纹把恒定画质模式的码率拉爆。
+  /// playback_path 非空且画布宽度 > 2560 时，在同一 ffmpeg 进程中同步输出一份
+  /// 2560 宽（<=4096，确保浏览器 GPU 硬件解码）无 B 帧短 GOP 流畅回放代理。
   VideoWriter(const std::string& path, int w, int h, double fps,
-              int max_bitrate_mbps = 25);
+              int max_bitrate_mbps = 25, const std::string& playback_path = "");
   ~VideoWriter() = default;
 
   VideoWriter(const VideoWriter&) = delete;

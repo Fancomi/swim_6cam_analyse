@@ -31,11 +31,13 @@ constexpr socket_t INVALID_SOCKET = -1;
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "swim/common.h"
@@ -381,6 +383,87 @@ void open_browser(const std::string& url) {
 #endif
 }
 
+/// 为老的 5K 录像在后台生成 2560 宽、短 GOP、无 B 帧的浏览器硬解流畅代理。
+/// 优先调用程序同目录自带的 ffmpeg.exe，写 .tmp 后原子改名，停服时可立即中止。
+bool transcode_playback_proxy(const std::filesystem::path& src_mp4,
+                              const std::filesystem::path& dst_mp4,
+                              const std::atomic<bool>& stop) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  if (fs::is_regular_file(dst_mp4, ec) && fs::file_size(dst_mp4, ec) > 0) return true;
+  if (!fs::is_regular_file(src_mp4, ec)) return false;
+
+  const fs::path tmp_mp4 = dst_mp4.parent_path() / "playback.tmp.mp4";
+  fs::remove(tmp_mp4, ec);
+#ifdef _WIN32
+  std::wstring ff_exe;
+  wchar_t mod[MAX_PATH]{};
+  if (GetModuleFileNameW(nullptr, mod, MAX_PATH) > 0) {
+    const fs::path cand = fs::path(mod).parent_path() / L"ffmpeg.exe";
+    if (fs::is_regular_file(cand, ec)) ff_exe = cand.wstring();
+  }
+  const std::wstring ff_arg0 = ff_exe.empty() ? L"ffmpeg.exe" : (L"\"" + ff_exe + L"\"");
+  std::wstring cmd =
+      ff_arg0 +
+      L" -hide_banner -loglevel error -y -i \"" + src_mp4.wstring() +
+      L"\" -threads 4 -vf \"scale=min(2560\\,iw):-2:flags=fast_bilinear\" "
+      L"-c:v libx264 -preset ultrafast -crf 23 -g 30 -bf 0 "
+      L"-maxrate 8M -bufsize 16M -pix_fmt yuv420p -movflags +faststart -an \"" +
+      tmp_mp4.wstring() + L"\"";
+  STARTUPINFOW si{};
+  si.cb = sizeof si;
+  si.dwFlags = STARTF_USESHOWWINDOW;
+  si.wShowWindow = SW_HIDE;
+  PROCESS_INFORMATION pi{};
+  std::vector<wchar_t> mutable_cmd(cmd.begin(), cmd.end());
+  mutable_cmd.push_back(L'\0');
+  const wchar_t* app = ff_exe.empty() ? nullptr : ff_exe.c_str();
+  if (!CreateProcessW(app, mutable_cmd.data(), nullptr, nullptr, FALSE,
+                      CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+                      nullptr, dst_mp4.parent_path().c_str(), &si, &pi)) {
+    return false;
+  }
+  CloseHandle(pi.hThread);
+  DWORD exit_code = 1;
+  bool aborted = false;
+  while (WaitForSingleObject(pi.hProcess, 100) == WAIT_TIMEOUT) {
+    if (stop.load(std::memory_order_acquire)) {
+      TerminateProcess(pi.hProcess, 1);
+      WaitForSingleObject(pi.hProcess, 3000);
+      aborted = true;
+      break;
+    }
+  }
+  if (!aborted) GetExitCodeProcess(pi.hProcess, &exit_code);
+  CloseHandle(pi.hProcess);
+  if (aborted || exit_code != 0 || !fs::is_regular_file(tmp_mp4, ec) ||
+      fs::file_size(tmp_mp4, ec) == 0) {
+    fs::remove(tmp_mp4, ec);
+    return false;
+  }
+#else
+  std::string cmd =
+      "ffmpeg -hide_banner -loglevel error -y -i \"" + src_mp4.string() +
+      "\" -threads 4 -vf \"scale=min(2560\\,iw):-2:flags=fast_bilinear\" "
+      "-c:v libx264 -preset ultrafast -crf 23 -g 30 -bf 0 "
+      "-maxrate 8M -bufsize 16M -pix_fmt yuv420p -movflags +faststart -an \"" +
+      tmp_mp4.string() + "\"";
+  const int rc = std::system(cmd.c_str());
+  if (rc != 0 || stop.load(std::memory_order_acquire) ||
+      !fs::is_regular_file(tmp_mp4, ec) || fs::file_size(tmp_mp4, ec) == 0) {
+    fs::remove(tmp_mp4, ec);
+    return false;
+  }
+#endif
+  fs::remove(dst_mp4, ec);
+  fs::rename(tmp_mp4, dst_mp4, ec);
+  if (ec) {
+    fs::remove(tmp_mp4, ec);
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 // ── 服务实现 ──────────────────────────────────────────────────────────────
@@ -420,6 +503,15 @@ struct WebServer::Impl {
   std::mutex idx_mu;
   FrameIndex frame_idx;
 
+  // 老录像流畅回放代理（playback.mp4）后台按需转码队列：单并发、按 sid 去重、停服可中断
+  std::mutex                      pb_mu;
+  std::condition_variable         pb_cv;
+  std::deque<std::string>         pb_q;
+  std::unordered_set<std::string> pb_pending;
+  std::unordered_set<std::string> pb_failed;
+  std::thread                     pb_th;
+  bool                            pb_started = false;
+
   Impl(const WebOptions& o, std::string m, WebCallbacks c)
       : opt(o), meta(std::move(m)), cb(std::move(c)),
         canvas(o.quality, o.width), follow(o.quality, o.follow_width) {}
@@ -436,6 +528,8 @@ struct WebServer::Impl {
                   const std::atomic<bool>* cancel);
   void serve_recording_frames(socket_t s, const std::string& sid,
                               const std::string& query);
+  std::string request_playback_proxy(const std::string& sid);
+  void playback_worker_loop();
 };
 
 void WebServer::Impl::serve_recordings_list(socket_t s) {
@@ -475,11 +569,14 @@ void WebServer::Impl::serve_recordings_list(socket_t s) {
     const uint64_t vsz = fs::file_size(vmp4, ec);
     const bool has_a = fs::is_regular_file(dir / "analysis.jsonl", ec);
     const bool has_s = fs::is_regular_file(dir / "summary.json", ec);
+    const fs::path pmp4 = dir / "playback.mp4";
+    const bool has_p = fs::is_regular_file(pmp4, ec) && fs::file_size(pmp4, ec) > 0;
     if (!first) out.push_back(',');
     first = false;
     out += "{\"id\":\"" + sid + "\",\"video_bytes\":" + std::to_string(vsz) +
            ",\"has_analysis\":" + (has_a ? "true" : "false") +
            ",\"has_summary\":" + (has_s ? "true" : "false") +
+           ",\"has_playback\":" + (has_p ? "true" : "false") +
            ",\"meta\":" + meta_raw + "}";
   }
   out += "]}";
@@ -531,7 +628,7 @@ void WebServer::Impl::serve_file(socket_t s, const std::string& method,
   std::ifstream f(path, std::ios::binary);
   if (!f.good()) return;
   f.seekg(static_cast<std::streamoff>(first));
-  std::vector<char> chunk(1u << 18);  // 256 KB 恒定内存流式发包
+  std::vector<char> chunk(1u << 19);  // 512 KB 恒定内存流式发包
   uint64_t rem = len;
   while (rem > 0 && !stop && !(cancel && cancel->load(std::memory_order_acquire))) {
     const size_t want = size_t(std::min<uint64_t>(rem, chunk.size()));
@@ -634,6 +731,54 @@ void WebServer::Impl::serve_recording_frames(socket_t s, const std::string& sid,
   }
   body += "]}";
   send_body(s, "application/json; charset=utf-8", body);
+}
+
+std::string WebServer::Impl::request_playback_proxy(const std::string& sid) {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::path(opt.record_dir) / sid;
+  const fs::path dst = dir / "playback.mp4";
+  const fs::path src = dir / "video.mp4";
+  std::error_code ec;
+  if (fs::is_regular_file(dst, ec) && fs::file_size(dst, ec) > 0) return "ready";
+  if (!fs::is_regular_file(src, ec)) return "missing";
+  std::lock_guard lk(pb_mu);
+  if (pb_failed.count(sid)) return "failed";
+  if (!pb_pending.count(sid)) {
+    pb_pending.insert(sid);
+    // 优先把刚点的场次放到队头，切会话时不必苦等前一条转完
+    pb_q.push_front(sid);
+    if (!pb_started && !stop) {
+      pb_started = true;
+      pb_th = std::thread([this] { playback_worker_loop(); });
+    }
+    pb_cv.notify_one();
+  }
+  return "building";
+}
+
+void WebServer::Impl::playback_worker_loop() {
+  namespace fs = std::filesystem;
+  for (;;) {
+    std::string sid;
+    {
+      std::unique_lock lk(pb_mu);
+      pb_cv.wait(lk, [this] { return stop.load() || !pb_q.empty(); });
+      if (stop) return;
+      sid = std::move(pb_q.front());
+      pb_q.pop_front();
+    }
+    const fs::path dir = fs::path(opt.record_dir) / sid;
+    const bool ok = transcode_playback_proxy(dir / "video.mp4", dir / "playback.mp4", stop);
+    {
+      std::lock_guard lk(pb_mu);
+      pb_pending.erase(sid);
+      if (!ok && !stop) pb_failed.insert(sid);
+    }
+    if (ok) {
+      printf("[Web] 已生成回放流畅代理 %s/playback.mp4\n", sid.c_str());
+      fflush(stdout);
+    }
+  }
 }
 
 bool WebServer::Impl::admit_page(const std::string& page, bool is_stream) {
@@ -805,8 +950,8 @@ void WebServer::Impl::handle(socket_t s, Conn* conn) {
   }
 
   const bool is_rec_video = (path.compare(0, 16, "/api/recordings/") == 0 &&
-                             path.size() > 26 &&
-                             path.compare(path.size() - 10, 10, "/video.mp4") == 0);
+                             ((path.size() > 26 && path.compare(path.size() - 10, 10, "/video.mp4") == 0) ||
+                              (path.size() > 29 && path.compare(path.size() - 13, 13, "/playback.mp4") == 0)));
   const bool is_stream = (path == "/canvas.mjpg" || path == "/follow.mjpg" ||
                           path == "/stats" || is_rec_video);
   if (opt.single_page && !is_stream && !admit_page(page, false)) {
@@ -887,15 +1032,24 @@ void WebServer::Impl::handle(socket_t s, Conn* conn) {
     const std::string leaf = sl == std::string::npos ? "" : rest.substr(sl + 1);
     if (opt.record_dir.empty() || !valid_session_id(sid)) {
       send_status(s, "404 Not Found", "text/plain", "recording not found\n");
-    } else if (leaf == "video.mp4" && (method == "GET" || method == "HEAD")) {
+    } else if ((leaf == "video.mp4" || leaf == "playback.mp4") &&
+               (method == "GET" || method == "HEAD")) {
       if (!register_stream(conn, page)) {
         send_status(s, "409 Conflict", "application/json; charset=utf-8",
                     "{\"error\":\"page_superseded\"}");
         return;
       }
       serve_file(s, method, req,
-                 std::filesystem::path(opt.record_dir) / sid / "video.mp4",
+                 std::filesystem::path(opt.record_dir) / sid / leaf,
                  "video/mp4", conn ? &conn->kicked : nullptr);
+    } else if (leaf == "prepare_playback" && method == "POST") {
+      const std::string st = request_playback_proxy(sid);
+      if (st == "missing") {
+        send_status(s, "404 Not Found", "application/json; charset=utf-8",
+                    "{\"status\":\"missing\"}");
+      } else {
+        send_body(s, "application/json; charset=utf-8", "{\"status\":\"" + st + "\"}");
+      }
     } else if (leaf == "summary.json" && method == "GET") {
       serve_file(s, method, req,
                  std::filesystem::path(opt.record_dir) / sid / "summary.json",
@@ -984,6 +1138,8 @@ WebServer::~WebServer() {
   }
   if (im_->acc.joinable()) im_->acc.join();
   im_->reap(true);
+  im_->pb_cv.notify_all();
+  if (im_->pb_th.joinable()) im_->pb_th.join();
 }
 
 void WebServer::publish_canvas(const uint8_t* bgr, int w, int h) {

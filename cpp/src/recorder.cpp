@@ -88,18 +88,31 @@ void write_atomic_file(const std::filesystem::path& target, const std::string& c
 
 // ── VideoWriter ─────────────────────────────────────────────────────────────
 VideoWriter::VideoWriter(const std::string& path, int w, int h, double fps,
-                         int max_bitrate_mbps) {
+                         int max_bitrate_mbps, const std::string& playback_path) {
   char rate_args[128] = "";
   if (max_bitrate_mbps > 0) {
     snprintf(rate_args, sizeof rate_args,
              "-maxrate %dM -bufsize %dM ", max_bitrate_mbps, max_bitrate_mbps * 2);
   }
-  char cmd[1024];
-  snprintf(cmd, sizeof cmd,
-           "ffmpeg -hide_banner -loglevel error -y -f rawvideo -pix_fmt bgr24 "
-           "-s %dx%d -r %.4f -i - -c:v libx264 -preset veryfast -crf 23 "
-           "%s-pix_fmt yuv420p -movflags +faststart \"%s\"",
-           w, h, fps, rate_args, path.c_str());
+  const bool dual_pb = !playback_path.empty() && w > 2560;
+  char cmd[2048];
+  if (dual_pb) {
+    // 原画 5002x2102 超过浏览器 H.264 硬件解码 4096 宽度上限（会退回纯 CPU 软解导致回放卡顿）。
+    // 在同一 ffmpeg 进程里同步再出一路 2560 宽、1s GOP、无 B 帧的回放代理，既零等待又不影响 COS 归档原画。
+    snprintf(cmd, sizeof cmd,
+             "ffmpeg -hide_banner -loglevel error -y -f rawvideo -pix_fmt bgr24 "
+             "-s %dx%d -r %.4f -i - "
+             "-filter_complex \"[0:v]split=2[hi][lo];[lo]scale=2560:-2:flags=fast_bilinear[pb]\" "
+             "-map \"[hi]\" -c:v libx264 -preset veryfast -crf 23 -g 30 %s-pix_fmt yuv420p -movflags +faststart \"%s\" "
+             "-map \"[pb]\" -c:v libx264 -preset ultrafast -crf 23 -g 30 -bf 0 -maxrate 8M -bufsize 16M -pix_fmt yuv420p -movflags +faststart \"%s\"",
+             w, h, fps, rate_args, path.c_str(), playback_path.c_str());
+  } else {
+    snprintf(cmd, sizeof cmd,
+             "ffmpeg -hide_banner -loglevel error -y -f rawvideo -pix_fmt bgr24 "
+             "-s %dx%d -r %.4f -i - -c:v libx264 -preset veryfast -crf 23 -g 30 "
+             "%s-pix_fmt yuv420p -movflags +faststart \"%s\"",
+             w, h, fps, rate_args, path.c_str());
+  }
 #ifndef _WIN32
   const bool has_ff = std::system("command -v ffmpeg >/dev/null 2>&1") == 0;
 #else
@@ -111,7 +124,10 @@ VideoWriter::VideoWriter(const std::string& path, int w, int h, double fps,
     if (bool(*p)) {
       pipe_ = std::move(p);
       bytes_ = size_t(w) * h * 3;
-      if (max_bitrate_mbps > 0)
+      if (dual_pb)
+        printf("[Writer] %s + playback.mp4 (原分辨率 %dx%d 限 %dM + 2560p 流畅代理, ffmpeg 双流)\n",
+               path.c_str(), w, h, max_bitrate_mbps);
+      else if (max_bitrate_mbps > 0)
         printf("[Writer] %s codec=libx264 (原分辨率 %dx%d 限 %dM, ffmpeg 管道)\n",
                path.c_str(), w, h, max_bitrate_mbps);
       else
@@ -246,9 +262,10 @@ void AutoRecorder::start_session(const char* trigger, const std::string& pre_sid
     below_sec_ = 0.0;
   }
 
-  const std::string video_path = (fs::path(sess_dir_) / "video.mp4").string();
-  const std::string jsonl_path = (fs::path(sess_dir_) / "analysis.jsonl").string();
-  writer_ = std::make_unique<VideoWriter>(video_path, w_, h_, fps_, opt_.bitrate_mbps);
+  const std::string video_path    = (fs::path(sess_dir_) / "video.mp4").string();
+  const std::string playback_path = (fs::path(sess_dir_) / "playback.mp4").string();
+  const std::string jsonl_path    = (fs::path(sess_dir_) / "analysis.jsonl").string();
+  writer_ = std::make_unique<VideoWriter>(video_path, w_, h_, fps_, opt_.bitrate_mbps, playback_path);
   jsonl_.open(jsonl_path, std::ios::binary | std::ios::trunc);
   SWIM_CHECK(jsonl_.good(), "无法创建分析对齐文件 " + jsonl_path);
 
