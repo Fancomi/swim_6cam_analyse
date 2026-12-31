@@ -16,6 +16,7 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "swim/common.h"
 
@@ -55,6 +56,18 @@ class FrameSource {
   /// 「GPU/推理慢」—— 前者六路的到帧率会分叉，后者六路一起降。默认空实现，
   /// 只有多路那条实现有意义（单路的到帧率就是端到端帧率，没有新信息）。
   virtual std::string status() const { return {}; }
+
+  /// 线程安全的连接子系统健康快照 JSON（供 /api/health 与界面独立展示，绝不阻塞取帧）。
+  virtual std::string health_json() const {
+    return "{\"backend\":\"unknown\",\"live\":false,\"healthy\":true,"
+           "\"configured\":1,\"online\":1,\"reconnecting\":0,\"reconnects\":0,\"drops\":0,\"held\":0}";
+  }
+
+  /// 累计断线重连次数（无锁原子读取，用于高频重连网络告警）。
+  virtual int64_t total_reconnects() const { return 0; }
+
+  /// 当前配置的直播流地址列表（供硬件监控匹配相机所在网卡网段）。
+  virtual std::vector<std::string> stream_uris() const { return {}; }
 
   /// uri 为视频文件路径或流地址（rtsp://、rtmp:// 等）。
   /// prefetch=true 时内部起一个解码线程预取，使解码与推理真正重叠 ——

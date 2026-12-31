@@ -83,7 +83,7 @@ message(STATUS "TensorRT: ${TRT_INCLUDE}")
 add_executable(swim_analyse
   src/main.cpp src/pipeline.cpp src/trt_engine.cpp
   src/frame_source.cpp src/proc.cpp src/metrics.cpp src/common.cpp src/kernels.cu
-  src/stats.cpp src/recorder.cpp src/web.cpp src/web_ui.cpp)
+  src/stats.cpp src/recorder.cpp src/hw_monitor.cpp src/web.cpp src/web_ui.cpp)
 
 target_include_directories(swim_analyse PRIVATE include ${TRT_INCLUDE})
 target_link_libraries(swim_analyse PRIVATE
@@ -122,7 +122,7 @@ if(UNIX)
   target_link_libraries(swim_analyse PRIVATE dl pthread)
 endif()
 if(WIN32)
-  target_link_libraries(swim_analyse PRIVATE ws2_32)   # web.cpp 的 winsock2
+  target_link_libraries(swim_analyse PRIVATE ws2_32 iphlpapi cfgmgr32)   # winsock2 + 网卡/USB 速率监控
 endif()
 
 # 运行期要找到 TRT 的动态库：不拷 DLL（TRT lib 目录 2.3 GB），只把路径写进

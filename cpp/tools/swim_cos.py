@@ -17,10 +17,11 @@ from __future__ import annotations
 
 import argparse
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
+import ipaddress
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -39,8 +40,15 @@ import urllib.request
 import uuid
 import zipfile
 
-from qcloud_cos import CosConfig, CosS3Client
-from qcloud_cos.cos_exception import CosServiceError
+try:
+    from qcloud_cos import CosConfig, CosS3Client
+    from qcloud_cos.cos_exception import CosServiceError
+except ImportError:  # 允许无 COS SDK 的纯单元测试环境导入脱敏/暂存逻辑
+    CosConfig = None  # type: ignore
+    CosS3Client = object  # type: ignore
+
+    class CosServiceError(Exception):  # type: ignore
+        pass
 
 # ── COS 业务常量 ─────────────────────────────────────────────────────────────
 UPLOAD_BUCKET = "national-swimming-raw-1306404449"
@@ -51,10 +59,38 @@ UPDATE_BUCKET = "test-1306404449"
 UPDATE_REGION = "ap-beijing"
 UPDATE_PREFIX = "haotian/project/swim_6cam_update/"
 
+LOGS_BUCKET = "test-1306404449"
+LOGS_REGION = "ap-beijing"
+LOGS_PREFIX = "haotian/project/swim_6cam_logs/"
+
 UPDATE_SCHEMA = "swim-light-update-release-v1"
 RELEASE_NAME = re.compile(r"swim_analyse_light_(\d{8}_\d{6}_\d{3})\.zip\Z", re.ASCII)
 SESSION_ID = re.compile(r"[0-9]{8}_[0-9]{6}_[0-9]{3}\Z", re.ASCII)
+RUN_ID_RE = re.compile(r"run-([0-9]{8})T[0-9]{9}Z-([0-9]+)-[a-f0-9]{16,32}\Z", re.ASCII)
+DEVICE_ID_RE = re.compile(r"[a-f0-9]{32}\Z", re.ASCII)
 SHA256_RE = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
+LOG_SOURCE_RE = re.compile(
+    r"(?:run\.json|launcher\.log|cos-upload\.log|[0-9]{2}-server\.(?:stdout|stderr)\.log)\Z",
+    re.ASCII,
+)
+LOG_PART_RE = re.compile(r"([^/]+)/([0-9]{16})-([0-9a-f]{64})\.json\Z", re.ASCII)
+LOG_CHUNK_BYTES = 256 * 1024
+BEIJING_TZ = timezone(timedelta(hours=8))
+
+# 严格隐私/凭证脱敏规则（仿 lidar_projects/apps/cos_common/field_logs.py）：
+# 绝不将密钥、Token、邮箱、本地绝对路径、公网 IP 或用户目录上传到云端。
+_LOG_SECRET_RE = re.compile(
+    r"(?i)(?:secret|token|password|passphrase|passwd|passcode|pwd|cookie|authorization|bearer|"
+    r"signature|q-(?:sign|ak)|api[-_ ]?key|access[-_ ]?key|credential|private[-_ ]?key|"
+    r"session[-_ ]?key|AKID[a-z0-9]+|[\w.+-]+@[\w.-]+|"
+    r"密钥|密码|口令|凭据|令牌|签名|browser[-_ ]?profile|user-data-dir)"
+)
+_LOG_RTSP_RE = re.compile(r"\b(rtsp|rtsps|rtmp|srt)://(?:[^/\s@]+@)?([^/\s:]+)(?::\d+)?(?:/[^\s，。,；;]*)?", re.I)
+_LOG_WIN_PATH_RE = re.compile(r"(?:[A-Za-z]:\\|\\\\)[^\s\"'，。()（）<>|]+")
+_LOG_UNIX_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.:/-])/(?:mnt|home|Users|tmp|var|etc)/[^\s\"'，。()（）]+")
+_LOG_IP_RE = re.compile(r"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b")
+_LOG_FPS_PROGRESS_RE = re.compile(r"^\[\d+s\]\s+\d+\s+帧\s+[0-9.]+\s+fps\b")
+_LOG_TRT_PROGRESS_RE = re.compile(r"^\[TRT\]\s+(?:构建中\b|\|\s+)")
 DESCRIPTOR_SUFFIX = ".release.json"
 MAX_JSON_BYTES = 16 * 1024 * 1024
 MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
@@ -160,6 +196,8 @@ class ImmutableClient(CosS3Client):
 
 class CosStore:
     def __init__(self, bucket: str, region: str, prefix: str, stop: threading.Event | None = None):
+        if CosConfig is None:
+            raise RuntimeError("当前 Python 环境缺少 qcloud-cos-python-sdk-v5 依赖")
         sid, sk = load_credentials()
         self.bucket = bucket
         self.region = region
@@ -464,39 +502,83 @@ def cmd_upload(args, stop: threading.Event) -> int:
 
     monitor = start_parent_monitor(args.parent_pid, stop) if args.parent_pid else None
     store: CosStore | None = None
+    status_path = data_root / ".cos-status.json"
+    uploaded_total = 0
+    consec_errors = 0
+    last_error = ""
+
+    def _write_status(alive: bool, pending_cnt: int) -> None:
+        try:
+            write_atomic(status_path, json_bytes({
+                "alive": alive,
+                "pid": os.getpid(),
+                "ts_ms": int(time.time() * 1000),
+                "pending": pending_cnt,
+                "uploaded": uploaded_total,
+                "consecutive_errors": consec_errors,
+                "last_error": last_error,
+            }))
+        except Exception:
+            pass
+
     try:
         LOG.info("event=watcher_started data_root=%s bucket=%s prefix=%s",
                  data_root, dest["bucket"], dest["prefix"])
+        _write_status(True, 0)
         while not stop.is_set():
             failed = False
-            pending = _discover_sessions(data_root, dest)
-            if pending:
-                try:
+            pending_cnt = 0
+            try:
+                pending = _discover_sessions(data_root, dest)
+                pending_cnt = len(pending)
+                if pending:
                     if store is None:
                         store = CosStore(dest["bucket"], dest["region"], dest["prefix"], stop)
-                    for sid, unit, meta, ssha in pending:
+                    for idx, (sid, unit, meta, ssha) in enumerate(pending):
                         if stop.is_set():
                             break
                         LOG.info("event=upload_start sid=%s", sid)
                         try:
                             m = upload_session(store, data_root, sid, unit, meta, ssha, stop)
                             total_mb = sum(f["size"] for f in m["files"]) / 1e6
+                            uploaded_total += 1
+                            consec_errors = 0
+                            last_error = ""
+                            pending_cnt = max(0, len(pending) - idx - 1)
+                            _write_status(True, pending_cnt)
                             LOG.info("event=upload_done sid=%s files=%d mb=%.1f", sid, len(m["files"]), total_mb)
                         except Exception as e:
                             if not stop.is_set():
                                 failed = True
-                                LOG.error("event=upload_failed sid=%s error=%s", sid, safe_error(e))
-                except Exception as e:
-                    if not stop.is_set():
-                        failed = True
-                        store = None
-                        LOG.error("event=cos_connect_failed error=%s", safe_error(e))
+                                consec_errors += 1
+                                last_error = safe_error(e)
+                                store = None  # 重建连接池，防陈旧 TLS/Socket 粘死
+                                LOG.error("event=upload_failed sid=%s error=%s", sid, last_error)
+                                break
+                else:
+                    if consec_errors > 0:
+                        consec_errors = 0
+                        last_error = ""
+            except Exception as e:
+                if not stop.is_set():
+                    failed = True
+                    consec_errors += 1
+                    last_error = safe_error(e)
+                    store = None
+                    LOG.error("event=cos_loop_failed error=%s", last_error)
+
+            _write_status(True, pending_cnt)
             if args.once:
                 return 1 if failed else 0
-            stop.wait(args.poll_seconds)
+            # 连续异常时指数退避（基础轮询 -> 2x -> 4x，封顶 120s），恢复即刻回原间隔
+            wait_sec = float(args.poll_seconds)
+            if consec_errors > 0:
+                wait_sec = min(120.0, max(wait_sec, 5.0) * (2 ** min(consec_errors - 1, 4)))
+            stop.wait(wait_sec)
         return 0
     finally:
         stop.set()
+        _write_status(False, 0)
         if monitor is not None:
             monitor.join(timeout=2.0)
         LOG.info("event=watcher_stopped")
@@ -1269,6 +1351,376 @@ def cmd_update(args, stop: threading.Event) -> int:
     return 1
 
 
+# ── 4. 现场诊断日志脱敏采集、离线暂存补传与只读排障查询（仿 lidar_projects/field_logs）──
+def _sanitize_ip(raw_ip: str) -> str:
+    try:
+        addr = ipaddress.IPv4Address(raw_ip)
+        return str(addr) if (addr.is_private and not addr.is_loopback) else "[ip]"
+    except ValueError:
+        return "[ip]"
+
+
+def sanitize_log_line(line: str) -> str | None:
+    """将单行现场日志做严格隐私脱敏，过滤高频刷屏的每秒进度条，仅保留必要排障信息。"""
+    s = line.strip()
+    if not s:
+        return None
+    # 过滤每秒刷新的控制台进度行与 TensorRT 现烘进度条（保留 [Health] / [TRT] 摘要与全部关键事件行）
+    if _LOG_FPS_PROGRESS_RE.match(s) or _LOG_TRT_PROGRESS_RE.match(s):
+        return None
+    # 先剥掉 RTSP/RTMP 凭据段与本机绝对路径，保留有效排障语义的同时绝不泄露账号/目录
+    s = _LOG_RTSP_RE.sub(lambda m: f"{m.group(1).lower()}://{_sanitize_ip(m.group(2))}", s)
+    s = _LOG_WIN_PATH_RE.sub("[path]", s)
+    s = _LOG_UNIX_PATH_RE.sub("[path]", s)
+    if _LOG_SECRET_RE.search(s):
+        return "[redacted]"
+    s = _LOG_IP_RE.sub(lambda m: _sanitize_ip(m.group(0)), s)
+    s = re.sub(r"[\x00-\x08\x0b-\x1f\ufffd]", "", s)
+    return s[:2048] if s else None
+
+
+def sanitize_run_manifest(doc: dict) -> dict:
+    """只投影运行清单的允许字段，绝不拷贝本机路径、环境变量或命令行原始参数。"""
+    out: dict = {
+        "version": 1,
+        "sport": "swimming",
+        "mode": "live",
+        "status": sanitize_log_line(str(doc.get("status", ""))) or "unknown",
+    }
+    for k in ("started_utc", "ended_utc", "package_utc"):
+        v = doc.get(k)
+        if isinstance(v, str) and v:
+            out[k] = v[:64]
+    for k in ("launcher_exit_code", "browser_restarts", "cos_restarts", "log_complete"):
+        v = doc.get(k)
+        if type(v) in (int, bool):
+            out[k] = v
+    servers = []
+    for ch in (doc.get("children") or []):
+        if not isinstance(ch, dict):
+            continue
+        item: dict = {"role": str(ch.get("role", ""))[:32]}
+        for sk in ("state", "started_utc", "ended_utc", "native_exit_hex"):
+            sv = ch.get(sk)
+            if isinstance(sv, str) and sv:
+                item[sk] = sv[:64]
+        for nk in ("native_exit_code", "log_complete", "stop_requested"):
+            nv = ch.get(nk)
+            if type(nv) in (int, bool):
+                item[nk] = nv
+        for stream_name in ("stdout", "stderr"):
+            st = ch.get(stream_name)
+            if isinstance(st, dict):
+                item[stream_name + "_state"] = str(st.get("state", ""))[:24]
+                if isinstance(st.get("bytes"), int):
+                    item[stream_name + "_bytes"] = st["bytes"]
+        servers.append(item)
+    out["servers"] = servers
+    return out
+
+
+def _log_sha(obj: dict) -> str:
+    return hashlib.sha256(json_bytes(obj)).hexdigest()
+
+
+def _get_or_create_device_id(state_root: Path, create: bool = True) -> str:
+    p = state_root / "device.json"
+    if create and not p.exists():
+        state_root.mkdir(parents=True, exist_ok=True)
+        write_atomic(p, json_bytes({"id": uuid.uuid4().hex}))
+    data = json.loads(p.read_text(encoding="utf-8"))
+    dev = str(data.get("id", ""))
+    if not DEVICE_ID_RE.fullmatch(dev):
+        raise ValueError("invalid local device identity")
+    return dev
+
+
+def _stage_log_batch(pending_dir: Path, device: str, rid: str, source: str,
+                     records: list, offset: int) -> None:
+    if not records:
+        return
+    body = {"version": 1, "source": source, "offset": int(offset), "records": records}
+    env = {"device": device, "run": rid, "body": body}
+    digest = _log_sha(env)
+    pending_dir.mkdir(parents=True, exist_ok=True)
+    target = pending_dir / f"{digest}.pending"
+    if not target.exists():
+        write_atomic(target, json_bytes(env))
+
+
+def _collect_text_file(pending_dir: Path, device: str, rid: str, source: str,
+                       path: Path, cursor: dict, save_cb, final: bool) -> None:
+    if not path.is_file():
+        return
+    size = path.stat().st_size
+    pos = int(cursor.get("pos", 0))
+    if size < pos:
+        cursor.clear()
+        pos = 0
+    with path.open("rb") as f:
+        if pos > 0:
+            f.seek(max(0, pos - 128))
+            tail_sha = hashlib.sha256(f.read(min(pos, 128))).hexdigest()
+            if tail_sha != cursor.get("tail"):
+                cursor.clear()
+                pos = 0
+        f.seek(pos)
+        while pos < size:
+            raw = f.read(min(LOG_CHUNK_BYTES, size - pos))
+            if not raw:
+                break
+            last_nl = raw.rfind(b"\n")
+            if last_nl >= 0:
+                raw = raw[:last_nl + 1]
+            elif len(raw) < LOG_CHUNK_BYTES and not final:
+                break
+            # 按 \n 与 \r 拆分（过滤掉 \r 覆盖刷新的进度行，保留真实诊断事件）
+            rows = []
+            for seg in raw.replace(b"\r", b"\n").split(b"\n"):
+                if not seg or len(seg) > 16384:
+                    continue
+                cleaned = sanitize_log_line(seg.decode("utf-8-sig", "replace"))
+                if cleaned:
+                    rows.append(cleaned)
+            if rows:
+                _stage_log_batch(pending_dir, device, rid, source, rows, pos)
+            pos += len(raw)
+            f.seek(max(0, pos - 128))
+            cursor.clear()
+            cursor.update(pos=pos, tail=hashlib.sha256(f.read(min(pos, 128))).hexdigest())
+            save_cb()
+
+
+def _collect_run_dir(state_root: Path, pending_dir: Path, device: str,
+                     run_dir: Path, final: bool, cos_log_path: Path | None = None) -> None:
+    manifest_path = run_dir / "run.json"
+    if not manifest_path.is_file():
+        return
+    try:
+        doc = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return
+    rid = str(doc.get("run_id", ""))
+    if not RUN_ID_RE.fullmatch(rid) or doc.get("field_log_upload") is not True:
+        return
+
+    ckpt_dir = state_root / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = ckpt_dir / f"{rid}.json"
+    state = {}
+    if ckpt_path.is_file():
+        try:
+            state = json.loads(ckpt_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            state = {}
+
+    def save_ckpt():
+        write_atomic(ckpt_path, json_bytes(state))
+
+    # 1) 投影并暂存 run.json 快照（有变化才递增序号，避免重复上传）
+    meta = sanitize_run_manifest(doc)
+    meta_sha = _log_sha(meta)
+    if state.get("run.json.sha") != meta_sha:
+        seq = int(state.get("run.json.seq", 0))
+        _stage_log_batch(pending_dir, device, rid, "run.json", [meta], seq)
+        state["run.json.seq"] = seq + 1
+        state["run.json.sha"] = meta_sha
+        save_ckpt()
+
+    # 2) 按字节游标增量采集启动器日志与主服务 stdout/stderr
+    sources = [("launcher.log", run_dir / "launcher.log"),
+               ("01-server.stdout.log", run_dir / "01-server.stdout.log"),
+               ("01-server.stderr.log", run_dir / "01-server.stderr.log")]
+    if cos_log_path is not None and cos_log_path.is_file():
+        sources.append(("cos-upload.log", cos_log_path))
+    for src_name, src_path in sources:
+        if not LOG_SOURCE_RE.fullmatch(src_name):
+            continue
+        cur = state.setdefault(src_name, {})
+        _collect_text_file(pending_dir, device, rid, src_name, src_path, cur, save_ckpt, final)
+
+    if final and doc.get("ended_utc"):
+        state["complete"] = True
+        save_ckpt()
+
+
+def _deliver_pending_logs(state_root: Path, pending_dir: Path, device: str,
+                          store: CosStore | None, bucket: str, region: str,
+                          prefix: str, stop: threading.Event) -> tuple[CosStore | None, int, int, int]:
+    sent = 0
+    errors = 0
+    pending = sorted(pending_dir.glob("*.pending"), key=lambda p: p.stat().st_mtime) if pending_dir.is_dir() else []
+    consec_fail = 0
+    for p in pending:
+        if stop.is_set():
+            break
+        try:
+            env = json.loads(p.read_text(encoding="utf-8"))
+            rid = str(env["run"])
+            body = env["body"]
+            m_run = RUN_ID_RE.fullmatch(rid)
+            source = str(body["source"])
+            offset = int(body["offset"])
+            if (not m_run or env.get("device") != device or _log_sha(env) != p.stem
+                    or not LOG_SOURCE_RE.fullmatch(source) or offset < 0):
+                p.unlink(missing_ok=True)
+                continue
+            utc_day = m_run.group(1)
+            rel_key = f"{device}/{utc_day}/{rid}/{source}/{offset:016d}-{_log_sha(body)}.json"
+            if store is None:
+                store = CosStore(bucket, region, prefix, stop)
+            store.put_json(rel_key, body, forbid_overwrite=True)
+            p.unlink(missing_ok=True)
+            sent += 1
+            consec_fail = 0
+        except Exception:
+            errors += 1
+            consec_fail += 1
+            store = None
+            if consec_fail >= 2:
+                break
+    rem = len(list(pending_dir.glob("*.pending"))) if pending_dir.is_dir() else 0
+    write_atomic(state_root / "status.json", json_bytes({
+        "checked_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "device": device, "sent": sent, "pending": rem, "errors": errors,
+        "status": "deferred" if errors else "ok",
+    }))
+    return store, sent, rem, errors
+
+
+def cmd_logs(args, stop: threading.Event) -> int:
+    if os.environ.get("SWIM_DISABLE_FIELD_LOGS") == "1" and args.subcmd in ("watch", "flush"):
+        return 0
+    bucket, region, prefix = args.bucket, args.region, args.prefix
+
+    if args.subcmd in ("watch", "flush"):
+        data_root = Path(args.data_root).resolve()
+        state_root = data_root / "logs" / "field-logs"
+        pending_dir = state_root / "pending"
+        if args.subcmd == "flush":
+            if not pending_dir.is_dir() or not any(pending_dir.glob("*.pending")):
+                return 0
+            dev = _get_or_create_device_id(state_root, create=False)
+            lock = RootLock(state_root, "send.lock")
+            try:
+                _, _s, _r, errs = _deliver_pending_logs(state_root, pending_dir, dev, None, bucket, region, prefix, stop)
+                return 1 if errs else 0
+            finally:
+                lock.close()
+
+        # watch 模式：与录像上传、主分析服务完全隔离的独立守护进程
+        state_root.mkdir(parents=True, exist_ok=True)
+        dev = _get_or_create_device_id(state_root, create=True)
+        lock = RootLock(state_root, "watch.lock")
+        run_dir = Path(args.run_dir).resolve() if args.run_dir else None
+        runs_root = data_root / "logs" / "runs"
+        cos_log = data_root / ".swim-cos.log"
+        monitor = start_parent_monitor(args.parent_pid, stop) if args.parent_pid else None
+        store: CosStore | None = None
+        try:
+            while True:
+                final = stop.is_set()
+                if final:
+                    # 给启动器一点时间完成 run.json 与尾部 stdout 落盘
+                    time.sleep(0.8)
+                try:
+                    if run_dir and run_dir.is_dir():
+                        _collect_run_dir(state_root, pending_dir, dev, run_dir, final=final, cos_log_path=cos_log)
+                    # 顺带补采此前尚未封口完成的旧运行日志（最多最近 10 次）
+                    if runs_root.is_dir():
+                        old_runs = sorted(
+                            [d for d in runs_root.iterdir() if d.is_dir() and d != run_dir and RUN_ID_RE.fullmatch(d.name)],
+                            key=lambda d: d.name, reverse=True
+                        )[:10]
+                        for old in old_runs:
+                            ckpt = state_root / "checkpoints" / f"{old.name}.json"
+                            if ckpt.is_file():
+                                try:
+                                    if json.loads(ckpt.read_text(encoding="utf-8")).get("complete"):
+                                        continue
+                                except Exception:
+                                    pass
+                            _collect_run_dir(state_root, pending_dir, dev, old, final=True, cos_log_path=None)
+                except Exception:
+                    pass
+                try:
+                    store, _s, _r, errs = _deliver_pending_logs(state_root, pending_dir, dev, store, bucket, region, prefix, stop)
+                except Exception:
+                    errs = 1
+                    store = None
+                if final or args.once:
+                    return 1 if errs else 0
+                stop.wait(max(5.0, float(args.poll_seconds)))
+        finally:
+            stop.set()
+            if monitor is not None:
+                monitor.join(timeout=2.0)
+            lock.close()
+
+    # 只读排障查询：list / read（按北京时间日期查询云端现场日志）
+    store = CosStore(bucket, region, prefix, stop)
+    day = datetime.strptime(args.date, "%Y-%m-%d").date()
+    utc_days = [(day - timedelta(days=1)).strftime("%Y%m%d"), day.strftime("%Y%m%d")]
+
+    if args.subcmd == "list":
+        devices = [args.device] if args.device else [
+            rel.rstrip("/") for kind, rel in store.list_keys("", delimiter="/")
+            if kind == "dir" and DEVICE_ID_RE.fullmatch(rel.rstrip("/"))
+        ]
+        rows = []
+        for dev in devices:
+            for uday in utc_days:
+                for kind, rel in store.list_keys(f"{dev}/{uday}/", delimiter="/"):
+                    if kind != "dir":
+                        continue
+                    rid = rel.rstrip("/").split("/")[-1]
+                    m = RUN_ID_RE.fullmatch(rid)
+                    if not m:
+                        continue
+                    stamp = datetime.strptime(rid.split("-")[1], "%Y%m%dT%H%M%S%fZ").replace(tzinfo=timezone.utc)
+                    local_dt = stamp.astimezone(BEIJING_TZ)
+                    if local_dt.date() == day:
+                        rows.append({"device": dev, "run": rid, "beijing": local_dt.isoformat()})
+        for row in sorted(rows, key=lambda r: r["beijing"], reverse=True):
+            print(json.dumps(row, ensure_ascii=False))
+        return 0
+
+    if args.subcmd == "read":
+        dev, rid = args.device, args.run
+        if not DEVICE_ID_RE.fullmatch(dev) or not RUN_ID_RE.fullmatch(rid):
+            raise ValueError("设备编号或运行编号格式无效")
+        utc_day = RUN_ID_RE.fullmatch(rid).group(1)
+        run_prefix = f"{dev}/{utc_day}/{rid}/"
+        groups: dict[str, list[tuple[int, str, str]]] = {}
+        for kind, rel in store.list_keys(run_prefix, delimiter=""):
+            if kind != "obj":
+                continue
+            tail = rel[len(run_prefix):]
+            pm = LOG_PART_RE.fullmatch(tail)
+            if not pm:
+                continue
+            src_name, off_s, sha_s = pm.groups()
+            if not LOG_SOURCE_RE.fullmatch(src_name):
+                continue
+            groups.setdefault(src_name, []).append((int(off_s), sha_s, rel))
+        for src_name in sorted(groups):
+            if args.source and src_name not in (args.source, "run.json"):
+                continue
+            ordered = sorted(groups[src_name])
+            if args.tail_parts and args.tail_parts > 0:
+                ordered = ordered[-args.tail_parts:]
+            for off, sha_s, rel in ordered:
+                body = store.get_json(rel)
+                if not body or _log_sha(body) != sha_s:
+                    raise RuntimeError(f"日志分片校验失败: {src_name}/{off}")
+                print(json.dumps({"source": src_name, "offset": off, "count": len(body.get("records", []))}, ensure_ascii=False))
+                for rec in body.get("records", []):
+                    print(json.dumps(rec, ensure_ascii=False))
+        return 0
+
+    return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="swim_6cam_analyse COS helper")
     sub = p.add_subparsers(dest="group", required=True)
@@ -1314,6 +1766,31 @@ def build_parser() -> argparse.ArgumentParser:
         cmd.add_argument("--bucket", default=os.environ.get("SWIM_UPDATE_BUCKET", UPDATE_BUCKET))
         cmd.add_argument("--region", default=os.environ.get("SWIM_UPDATE_REGION", UPDATE_REGION))
         cmd.add_argument("--prefix", default=os.environ.get("SWIM_UPDATE_PREFIX", UPDATE_PREFIX))
+
+    # logs（现场诊断日志脱敏采集上传 + 远端只读排障查询）
+    lg = sub.add_parser("logs", help="现场运行诊断日志脱敏上传与远端查询")
+    lg_sub = lg.add_subparsers(dest="subcmd", required=True)
+    lw = lg_sub.add_parser("watch", help="持续采集脱敏诊断日志并异步上传到 COS")
+    lw.add_argument("--data-root", required=True)
+    lw.add_argument("--run-dir", default="")
+    lw.add_argument("--parent-pid", type=int, default=0)
+    lw.add_argument("--poll-seconds", type=float, default=30.0)
+    lw.add_argument("--once", action="store_true")
+    lf = lg_sub.add_parser("flush", help="补传离线暂存的诊断日志")
+    lf.add_argument("--data-root", required=True)
+    ll = lg_sub.add_parser("list", help="按北京时间日期列出云端现场启动日志")
+    ll.add_argument("--date", required=True, metavar="YYYY-MM-DD")
+    ll.add_argument("--device", default="")
+    lr = lg_sub.add_parser("read", help="校验并读取指定运行的云端诊断日志")
+    lr.add_argument("--date", required=True, metavar="YYYY-MM-DD")
+    lr.add_argument("--device", required=True)
+    lr.add_argument("--run", required=True)
+    lr.add_argument("--source", default="")
+    lr.add_argument("--tail-parts", type=int, default=0)
+    for cmd in (lw, lf, ll, lr):
+        cmd.add_argument("--bucket", default=os.environ.get("SWIM_LOGS_BUCKET", LOGS_BUCKET))
+        cmd.add_argument("--region", default=os.environ.get("SWIM_LOGS_REGION", LOGS_REGION))
+        cmd.add_argument("--prefix", default=os.environ.get("SWIM_LOGS_PREFIX", LOGS_PREFIX))
     return p
 
 
@@ -1325,6 +1802,8 @@ def main(argv=None) -> int:
     try:
         if args.group == "upload":
             return cmd_upload(args, stop)
+        if args.group == "logs":
+            return cmd_logs(args, stop)
         return cmd_update(args, stop)
     except Exception as e:
         if stop.is_set():

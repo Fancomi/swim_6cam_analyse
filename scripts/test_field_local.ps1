@@ -84,7 +84,10 @@ $passArgs = New-Object Collections.Generic.List[string]
 $passArgs.Add($listPath)
 $passArgs.Add('--web-port'); $passArgs.Add([string]$Port)
 $passArgs.Add('--record-dir'); $passArgs.Add($recDir)
-if (-not $WithUpload) { $passArgs.Add('--no-upload') }
+if (-not $WithUpload) {
+    $passArgs.Add('--no-upload')
+    $passArgs.Add('--no-log-upload')
+}
 if ($ExtraArgs) {
     foreach ($a in $ExtraArgs) { $passArgs.Add($a) }
 }

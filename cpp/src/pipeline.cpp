@@ -73,29 +73,37 @@ Pipeline::Pipeline(const PipelineOptions& opt, double fps)
   ev_count_ = make_event();
 
   const int P = opt_.max_persons;
-  // 若存在在线轻量包投递的 model_updates/detect.onnx（兼容现场已部署旧底包 OTA 升级），
-  // 优先加载该新模型，并将 engine 缓存独立命名为 detect_ota.engine 避免误读旧 640 裸名 engine。
-  std::string det_onnx   = opt_.models_dir + "/detect.onnx";
-  std::string det_engine = opt_.models_dir + "/detect.engine";
+  // 若存在在线轻量包投递的 model_updates/detect.onnx 或 pose.onnx（兼容现场已部署旧底包 OTA 升级），
+  // 优先加载该新模型，并将 engine 缓存独立命名为 *_ota.engine 避免误读旧裸名 engine。
+  std::string det_onnx    = opt_.models_dir + "/detect.onnx";
+  std::string det_engine  = opt_.models_dir + "/detect.engine";
+  std::string pose_onnx   = opt_.models_dir + "/pose.onnx";
+  std::string pose_engine = opt_.models_dir + "/pose.engine";
   {
     std::error_code ec;
     const std::filesystem::path mdir = std::filesystem::path(opt_.models_dir).lexically_normal();
     const std::filesystem::path base =
         mdir.filename().empty() ? mdir.parent_path().parent_path() : mdir.parent_path();
-    const std::filesystem::path ota_onnx = base / "model_updates" / "detect.onnx";
-    if (std::filesystem::is_regular_file(ota_onnx, ec) &&
-        std::filesystem::file_size(ota_onnx, ec) > 0) {
-      det_onnx   = ota_onnx.string();
+    const std::filesystem::path ota_det = base / "model_updates" / "detect.onnx";
+    if (std::filesystem::is_regular_file(ota_det, ec) &&
+        std::filesystem::file_size(ota_det, ec) > 0) {
+      det_onnx   = ota_det.string();
       det_engine = (base / "model_updates" / "detect_ota.engine").string();
       printf("[Pipeline] 使用在线更新检测模型 %s\n", det_onnx.c_str());
+    }
+    const std::filesystem::path ota_pose = base / "model_updates" / "pose.onnx";
+    if (std::filesystem::is_regular_file(ota_pose, ec) &&
+        std::filesystem::file_size(ota_pose, ec) > 0) {
+      pose_onnx   = ota_pose.string();
+      pose_engine = (base / "model_updates" / "pose_ota.engine").string();
+      printf("[Pipeline] 使用在线更新姿态模型 %s\n", pose_onnx.c_str());
     }
   }
   det_ = TrtEngine::load(det_onnx, det_engine, "", 1, 1, 1, opt_.fp16);
   // opt batch 取常见人数 8，但必须夹在 [1, P] 内：opt > max 会让
   // OptimizationProfile 非法，buildSerializedNetwork 直接返回空
   // （--max-persons 5 时曾表现为"engine 构建失败"）
-  pose_ = TrtEngine::load(opt_.models_dir + "/pose.onnx",
-                          opt_.models_dir + "/pose.engine", "input",
+  pose_ = TrtEngine::load(pose_onnx, pose_engine, "input",
                           1, std::min(8, P), P, opt_.fp16);
 
   // 形状契约：支持矩形（如 1280x544）与方形（如 640x640）detect.onnx，

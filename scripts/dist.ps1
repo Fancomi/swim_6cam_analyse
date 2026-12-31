@@ -179,6 +179,7 @@ foreach ($opFile in @(
   @('scripts\update_light.ps1',     'scripts\update_light.ps1'),
   @('scripts\update_ui.ps1',        'scripts\update_ui.ps1'),
   @('scripts\run_managed.ps1',      'scripts\run_managed.ps1'),
+  @('scripts\_run_logs.ps1',        'scripts\_run_logs.ps1'),
   @('scripts\_managed_browser.ps1', 'scripts\_managed_browser.ps1')
 )) {
   $srcOp = Join-Path $Root $opFile[0]
@@ -209,7 +210,8 @@ Get-ChildItem -LiteralPath $FfDir -Filter '*.dll' -File -EA SilentlyContinue | F
 }
 $DetectEngine = Get-Engine detect
 Add-File $DetectEngine 'models\detect.engine'
-Add-File (Get-Engine pose) 'models\pose.engine'
+$PoseEngine = Get-Engine pose
+Add-File $PoseEngine 'models\pose.engine'
 Add-File (Join-Path $Root 'cpp\models\stitch.lut')     'models\stitch.lut'
 
 # Keep the ZCam setup logic in one source file.  The delivery copy is placed at
@@ -733,6 +735,11 @@ function Write-LightZip ($targetDir, [string]$CompatSha = '') {
     $relList += 'model_updates/detect.onnx'
     Copy-Verified (Get-Md5 $DetectEngine) $DetectEngine (Join-Path $lightStage 'model_updates\detect_ota.engine')
     $relList += 'model_updates/detect_ota.engine'
+    $poseOnnxSrc = Join-Path $Root 'cpp\models\pose.onnx'
+    Copy-Verified (Get-Md5 $poseOnnxSrc) $poseOnnxSrc (Join-Path $lightStage 'model_updates\pose.onnx')
+    $relList += 'model_updates/pose.onnx'
+    Copy-Verified (Get-Md5 $PoseEngine) $PoseEngine (Join-Path $lightStage 'model_updates\pose_ota.engine')
+    $relList += 'model_updates/pose_ota.engine'
   }
   $lightMeta = [ordered]@{
     schema        = 'swim-light-package-v1'

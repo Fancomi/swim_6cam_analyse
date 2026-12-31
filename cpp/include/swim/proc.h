@@ -9,6 +9,7 @@
 #pragma once
 
 #include <cstdio>
+#include <mutex>
 #include <string>
 
 namespace swim {
@@ -34,15 +35,20 @@ class Proc {
   FILE* file() const { return f_; }
   explicit operator bool() const { return f_ != nullptr; }
 
+  /// 跨线程紧急中止子进程（用于停机时立刻打断阻塞在读管道上的直播拉流进程）。
+  void terminate() noexcept;
+
   /// 关管道并等子进程结束，返回其退出码；幂等，已收过返回 0。
-  int close();
+  /// write_wait_ms > 0 时限制写模式等待收尾的最长时间（默认 -1 表示无限等待写完 moov）。
+  int close(int write_wait_ms = -1);
 
  private:
   FILE* f_    = nullptr;
   Mode  mode_ = Mode::Read;
 #ifdef _WIN32
   /// 子进程句柄；非空表示还没收尸。用 void* 存是为了不在头文件里拉 windows.h
-  /// （HANDLE 本身就是 void*）。
+  /// （HANDLE 本身就是 void*）。mu_ 保护 terminate() 与 close() 不竞态关闭句柄。
+  mutable std::mutex proc_mu_;
   void* proc_ = nullptr;
 #endif
 };

@@ -27,6 +27,7 @@ constexpr socket_t INVALID_SOCKET = -1;
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -37,6 +38,7 @@ constexpr socket_t INVALID_SOCKET = -1;
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -338,19 +340,30 @@ class MjpegStream {
     // swap 而非拷贝：整帧 31.5 MB，且这里是 raw_ 的唯一消费者。
     // 换出去的是上一轮的缓冲，于是两块缓冲被反复复用，运行期不再分配。
     const auto take = [&r](Raw& v) { std::swap(r, v); };
+    double last_err_ms = 0.0;
     while (raw_.wait(seq, take)) {
       if (r.w <= 0 || r.h <= 0 || r.bgr.size() != size_t(r.w) * r.h * 3) continue;
-      const cv::Mat m(r.h, r.w, CV_8UC3, r.bgr.data());
-      const cv::Mat* src = &m;
-      if (r.w > max_w_) {
-        // INTER_AREA：4 倍下采样用 LINEAR 会明显走样（细线闪烁），
-        // 而这条路在独立线程上，多花的 4 ms 不占帧预算
-        cv::resize(m, resized, {max_w_, std::max(1, r.h * max_w_ / r.w)}, 0, 0,
-                   cv::INTER_AREA);
-        src = &resized;
+      try {
+        const cv::Mat m(r.h, r.w, CV_8UC3, r.bgr.data());
+        const cv::Mat* src = &m;
+        if (r.w > max_w_) {
+          // INTER_AREA：4 倍下采样用 LINEAR 会明显走样（细线闪烁），
+          // 而这条路在独立线程上，多花的 4 ms 不占帧预算
+          cv::resize(m, resized, {max_w_, std::max(1, r.h * max_w_ / r.w)}, 0, 0,
+                     cv::INTER_AREA);
+          src = &resized;
+        }
+        if (!cv::imencode(".jpg", *src, out, par_)) continue;
+        jpg_.set([&](std::vector<uint8_t>& v) { v.swap(out); });
+      } catch (const std::exception& e) {
+        const double now = now_ms();
+        if (now - last_err_ms >= 5000.0) {
+          last_err_ms = now;
+          fprintf(stderr, "[Web] MJPEG 编码异常（已隔离，继续下一帧）: %s\n", e.what());
+          fflush(stderr);
+        }
+      } catch (...) {
       }
-      if (!cv::imencode(".jpg", *src, out, par_)) continue;
-      jpg_.set([&](std::vector<uint8_t>& v) { v.swap(out); });
     }
   }
 
@@ -418,8 +431,9 @@ bool transcode_playback_proxy(const std::filesystem::path& src_mp4,
   std::vector<wchar_t> mutable_cmd(cmd.begin(), cmd.end());
   mutable_cmd.push_back(L'\0');
   const wchar_t* app = ff_exe.empty() ? nullptr : ff_exe.c_str();
+  // BELOW_NORMAL_PRIORITY_CLASS：老录像代理转码刻意降权，绝不抢占实时六路解码、推理与录制 CPU
   if (!CreateProcessW(app, mutable_cmd.data(), nullptr, nullptr, FALSE,
-                      CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+                      CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
                       nullptr, dst_mp4.parent_path().c_str(), &si, &pi)) {
     return false;
   }
@@ -503,14 +517,20 @@ struct WebServer::Impl {
   std::mutex idx_mu;
   FrameIndex frame_idx;
 
-  // 老录像流畅回放代理（playback.mp4）后台按需转码队列：单并发、按 sid 去重、停服可中断
-  std::mutex                      pb_mu;
-  std::condition_variable         pb_cv;
-  std::deque<std::string>         pb_q;
-  std::unordered_set<std::string> pb_pending;
-  std::unordered_set<std::string> pb_failed;
-  std::thread                     pb_th;
-  bool                            pb_started = false;
+  // 老录像流畅回放代理（playback.mp4）后台按需转码队列：单并发、按 sid 去重、失败带冷却重试、停服可中断
+  struct ProxyFail {
+    int    attempts       = 0;
+    double retry_after_ms = 0.0;
+  };
+  static constexpr size_t kMaxConns = 64;
+  std::mutex                              pb_mu;
+  std::condition_variable                 pb_cv;
+  std::deque<std::string>                 pb_q;
+  std::unordered_set<std::string>         pb_pending;
+  std::unordered_map<std::string, ProxyFail> pb_failed;
+  std::atomic<int>                        pb_active{0};
+  std::thread                             pb_th;
+  bool                                    pb_started = false;
 
   Impl(const WebOptions& o, std::string m, WebCallbacks c)
       : opt(o), meta(std::move(m)), cb(std::move(c)),
@@ -742,7 +762,11 @@ std::string WebServer::Impl::request_playback_proxy(const std::string& sid) {
   if (fs::is_regular_file(dst, ec) && fs::file_size(dst, ec) > 0) return "ready";
   if (!fs::is_regular_file(src, ec)) return "missing";
   std::lock_guard lk(pb_mu);
-  if (pb_failed.count(sid)) return "failed";
+  auto fit = pb_failed.find(sid);
+  if (fit != pb_failed.end()) {
+    if (now_ms() < fit->second.retry_after_ms) return "failed";
+    // 冷却期结束后允许自愈重试，不再永久拉黑
+  }
   if (!pb_pending.count(sid)) {
     pb_pending.insert(sid);
     // 优先把刚点的场次放到队头，切会话时不必苦等前一条转完
@@ -767,12 +791,28 @@ void WebServer::Impl::playback_worker_loop() {
       sid = std::move(pb_q.front());
       pb_q.pop_front();
     }
-    const fs::path dir = fs::path(opt.record_dir) / sid;
-    const bool ok = transcode_playback_proxy(dir / "video.mp4", dir / "playback.mp4", stop);
+    pb_active.store(1, std::memory_order_relaxed);
+    bool ok = false;
+    try {
+      const fs::path dir = fs::path(opt.record_dir) / sid;
+      ok = transcode_playback_proxy(dir / "video.mp4", dir / "playback.mp4", stop);
+    } catch (const std::exception& e) {
+      fprintf(stderr, "[Web] 回放代理转码异常 %s: %s\n", sid.c_str(), e.what());
+      fflush(stderr);
+    } catch (...) {
+    }
+    pb_active.store(0, std::memory_order_relaxed);
     {
       std::lock_guard lk(pb_mu);
       pb_pending.erase(sid);
-      if (!ok && !stop) pb_failed.insert(sid);
+      if (ok) {
+        pb_failed.erase(sid);
+      } else if (!stop) {
+        auto& rec = pb_failed[sid];
+        ++rec.attempts;
+        const double cool_ms = std::min(120000.0, 30000.0 * double(1 << std::min(rec.attempts - 1, 2)));
+        rec.retry_after_ms = now_ms() + cool_ms;
+      }
     }
     if (ok) {
       printf("[Web] 已生成回放流畅代理 %s/playback.mp4\n", sid.c_str());
@@ -842,9 +882,23 @@ void WebServer::Impl::reap(bool all) {
 void WebServer::Impl::accept_loop() {
   for (;;) {
     const socket_t c = ::accept(ls, nullptr, nullptr);
-    if (c == INVALID_SOCKET) break;              // 析构关掉监听 socket 即走这里
+    if (c == INVALID_SOCKET) {
+      if (stop) break;  // 析构关掉监听 socket 即走这里
+      // 偶发瞬时 socket 错不退出监听线程，短暂退避后自愈恢复接单
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      continue;
+    }
     if (stop) { closesocket(c); break; }
     reap(false);
+    {
+      std::lock_guard lk(conn_mu);
+      if (conns.size() >= kMaxConns) {
+        send_status(c, "503 Service Unavailable", "application/json; charset=utf-8",
+                    "{\"error\":\"too_many_connections\"}");
+        closesocket(c);
+        continue;
+      }
+    }
     auto conn = std::make_unique<Conn>();
     Conn* raw = conn.get();
     raw->fd = c;
@@ -852,20 +906,28 @@ void WebServer::Impl::accept_loop() {
       std::lock_guard lk(conn_mu);
       conns.push_back(std::move(conn));
     }
-    raw->th = std::thread([this, c, raw] {
-      try {
-        handle(c, raw);
-      } catch (...) {
-      }
+    try {
+      raw->th = std::thread([this, c, raw] {
+        try {
+          handle(c, raw);
+        } catch (...) {
+        }
+        std::lock_guard lk(conn_mu);
+        if (raw->fd != INVALID_SOCKET) {
+          ::shutdown(raw->fd, SD_BOTH);
+          closesocket(raw->fd);
+          raw->fd = INVALID_SOCKET;
+        }
+        raw->streaming = false;
+        raw->done = true;
+      });
+    } catch (...) {
       std::lock_guard lk(conn_mu);
-      if (raw->fd != INVALID_SOCKET) {
-        ::shutdown(raw->fd, SD_BOTH);
-        closesocket(raw->fd);
-        raw->fd = INVALID_SOCKET;
-      }
-      raw->streaming = false;
-      raw->done = true;
-    });
+      conns.erase(std::remove_if(conns.begin(), conns.end(),
+                                 [raw](const auto& p) { return p.get() == raw; }),
+                  conns.end());
+      closesocket(c);
+    }
   }
 }
 
@@ -902,7 +964,12 @@ void WebServer::Impl::handle(socket_t s, Conn* conn) {
   if (path == "/api/service" && method == "GET") {
     const std::string body = cb.service_json ? cb.service_json()
                                              : "{\"service\":\"swim_6cam\"}";
-    send_body(s, "application/json", body);
+    send_body(s, "application/json; charset=utf-8", body);
+    return;
+  }
+  if (path == "/api/health" && method == "GET") {
+    const std::string body = cb.health_json ? cb.health_json() : "{\"ok\":true}";
+    send_body(s, "application/json; charset=utf-8", body);
     return;
   }
   if (path == "/api/service/stop" && method == "POST") {
@@ -1099,9 +1166,20 @@ WebServer::WebServer(const WebOptions& opt, std::string meta_json,
   sa.sin_port   = htons(static_cast<uint16_t>(opt.port));
   SWIM_CHECK(::inet_pton(AF_INET, opt.bind.c_str(), &sa.sin_addr) == 1,
              "--web-bind 不是合法 IPv4 地址: " + opt.bind);
-  SWIM_CHECK(::bind(im_->ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) == 0,
+  // 快速重启/热更新瞬间端口可能短暂处于释放窗口，自动退避重试最多约 2.8s
+  bool bound = false;
+  int bind_err = 0;
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    if (::bind(im_->ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) == 0) {
+      bound = true;
+      break;
+    }
+    bind_err = last_err();
+    if (attempt + 1 < 8) std::this_thread::sleep_for(std::chrono::milliseconds(350));
+  }
+  SWIM_CHECK(bound,
              "绑定 " + opt.bind + ":" + std::to_string(opt.port) + " 失败 (" +
-                 std::to_string(last_err()) + ")，端口可能已被占用");
+                 std::to_string(bind_err) + ")，端口可能已被占用");
   SWIM_CHECK(::listen(im_->ls, 16) == 0,
              "listen 失败 (" + std::to_string(last_err()) + ")");
 
@@ -1155,6 +1233,30 @@ bool WebServer::wants_canvas() const { return im_->canvas.wanted(); }
 bool WebServer::wants_follow() const { return im_->follow.wanted(); }
 bool WebServer::wants_stats()  const { return im_->stats_viewers > 0; }
 int  WebServer::selected() const { return im_->sel; }
+std::string WebServer::playback_health_json() const {
+  size_t active_conns = 0;
+  {
+    std::lock_guard lk(im_->conn_mu);
+    for (const auto& c : im_->conns)
+      if (c && !c->done) ++active_conns;
+  }
+  size_t pb_queued = 0;
+  {
+    std::lock_guard lk(im_->pb_mu);
+    pb_queued = im_->pb_q.size();
+  }
+  char buf[256];
+  snprintf(buf, sizeof buf,
+           "{\"healthy\":%s,\"active_conns\":%zu,\"max_conns\":%zu,"
+           "\"canvas_viewers\":%d,\"follow_viewers\":%d,\"stats_viewers\":%d,"
+           "\"proxy_active\":%d,\"proxy_queued\":%zu}",
+           active_conns < Impl::kMaxConns ? "true" : "false",
+           active_conns, Impl::kMaxConns,
+           im_->canvas.wanted() ? 1 : 0, im_->follow.wanted() ? 1 : 0,
+           im_->stats_viewers.load(std::memory_order_relaxed),
+           im_->pb_active.load(std::memory_order_relaxed), pb_queued);
+  return buf;
+}
 const std::string& WebServer::url() const { return im_->url; }
 
 }  // namespace swim

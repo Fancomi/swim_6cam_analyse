@@ -26,6 +26,7 @@ namespace swim {
 /// 看板与运维回调：让 WebServer 保持与 Pipeline/AutoRecorder 解耦。
 struct WebCallbacks {
   std::function<std::string()> service_json;     // GET  /api/service
+  std::function<std::string()> health_json;      // GET  /api/health（四模块独立健康汇总）
   std::function<void()>        request_stop;     // POST /api/service/stop (仅本机回环)
   std::function<std::string()> record_json;      // GET  /api/record
   std::function<void()>        record_start;     // POST /api/record/start
@@ -72,6 +73,8 @@ class WebServer {
   bool wants_stats() const;
   /// 前端选中的 track；-1 = 未选。
   int  selected() const;
+  /// 播放/推流子系统自身健康快照 JSON（供 /api/health 汇总）。
+  std::string playback_health_json() const;
 
   const std::string& url() const;
 

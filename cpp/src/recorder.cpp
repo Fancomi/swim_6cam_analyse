@@ -180,9 +180,9 @@ void VideoWriter::close() {
 
 // ── AutoRecorder ────────────────────────────────────────────────────────────
 AutoRecorder::AutoRecorder(const RecordOptions& opt, int w, int h, double fps,
-                           float ppm, float kpt_thr)
+                           float ppm, float kpt_thr, bool live)
     : opt_(opt), w_(w), h_(h), fps_(fps > 0 ? fps : 30.0),
-      ppm_(ppm), kpt_thr_(kpt_thr),
+      ppm_(ppm), kpt_thr_(kpt_thr), live_(live),
       frame_bytes_(size_t(std::max(0, w)) * size_t(std::max(0, h)) * 3) {
   auto_on_.store(opt_.enabled, std::memory_order_relaxed);
   fin_th_ = std::thread([this] { finalizer_loop(); });
@@ -522,7 +522,7 @@ void AutoRecorder::handle_write_error(const std::string& err) {
   update_writer_snap();
 }
 
-void AutoRecorder::rollover_session() {
+void AutoRecorder::rollover_session(const char* reason) {
   if (!session_open_) return;
   try {
     const std::string old_sid = sid_;
@@ -530,7 +530,7 @@ void AutoRecorder::rollover_session() {
     const std::string next_sid = make_session_id(opt_.dir, last_sid_);
 
     // 立即把旧段转交后台封口线程（<1ms），写盘线程立刻续开下一段
-    enqueue_close("segment_rollover", next_sid, /*is_final=*/false, /*faulted=*/false);
+    enqueue_close(reason ? reason : "segment_rollover", next_sid, /*is_final=*/false, /*faulted=*/false);
 
     prev_sid_ = old_sid;
     ++seg_index_;
@@ -598,8 +598,16 @@ void AutoRecorder::writer_loop() {
         }
         try {
           write_aligned_frame(item);
-          if (opt_.segment_sec > 0.0 && (rec_frames_ / fps_) >= opt_.segment_sec) {
-            rollover_session();
+          if (opt_.segment_sec > 0.0) {
+            const double frame_dur = rec_frames_ / fps_;
+            const double wall_dur =
+                started_ms_ > 0 ? std::max(0.0, double(epoch_ms() - started_ms_) / 1000.0) : 0.0;
+            if (frame_dur >= opt_.segment_sec) {
+              rollover_session("segment_rollover");
+            } else if (live_ && rec_frames_ >= 15 && wall_dur >= opt_.segment_sec * 1.25) {
+              // 硬件严重降速兜底：即便帧率远低于标称值，也按墙钟及时切段封口，防止 5 分钟分段被拉成 1 小时
+              rollover_session("segment_wall_limit");
+            }
           }
         } catch (const std::exception& e) {
           handle_write_error(e.what());
@@ -686,6 +694,12 @@ void AutoRecorder::finalize_one(PendingClose&& job) {
     return v.empty() ? "null" : ("\"" + json_escape(v) + "\"");
   };
 
+  const double frame_dur = job.n_frames / fps_;
+  const double wall_dur =
+      (job.ended_ms > job.started_ms) ? double(job.ended_ms - job.started_ms) / 1000.0 : frame_dur;
+  const double real_fps = (wall_dur > 0.5) ? (double(job.n_frames) / wall_dur) : fps_;
+  const bool fps_degraded = live_ && wall_dur >= 5.0 && real_fps < fps_ * 0.75;
+
   // 写出 summary.json（本次分段汇总 + 跨段连贯链信息）
   {
     std::ostringstream os;
@@ -700,8 +714,11 @@ void AutoRecorder::finalize_one(PendingClose&& job) {
        << "  \"first_src_frame\": " << job.first_src_frame << ",\n"
        << "  \"last_src_frame\": " << job.last_src_frame << ",\n"
        << "  \"frames\": " << job.n_frames << ",\n"
-       << "  \"duration_sec\": " << std::fixed << std::setprecision(2) << (job.n_frames / fps_) << ",\n"
+       << "  \"duration_sec\": " << std::fixed << std::setprecision(2) << frame_dur << ",\n"
+       << "  \"wall_duration_sec\": " << std::setprecision(2) << wall_dur << ",\n"
        << "  \"fps\": " << std::setprecision(4) << fps_ << ",\n"
+       << "  \"real_fps\": " << std::setprecision(2) << real_fps << ",\n"
+       << "  \"fps_degraded\": " << (fps_degraded ? "true" : "false") << ",\n"
        << "  \"width\": " << w_ << ",\n"
        << "  \"height\": " << h_ << ",\n"
        << "  \"ppm\": " << std::setprecision(2) << ppm_ << ",\n"
@@ -750,8 +767,11 @@ void AutoRecorder::finalize_one(PendingClose&& job) {
        << "  \"started_epoch_ms\": " << job.started_ms << ",\n"
        << "  \"ended_epoch_ms\": " << job.ended_ms << ",\n"
        << "  \"frames\": " << job.n_frames << ",\n"
-       << "  \"duration_sec\": " << std::fixed << std::setprecision(2) << (job.n_frames / fps_) << ",\n"
+       << "  \"duration_sec\": " << std::fixed << std::setprecision(2) << frame_dur << ",\n"
+       << "  \"wall_duration_sec\": " << std::setprecision(2) << wall_dur << ",\n"
        << "  \"fps\": " << std::setprecision(4) << fps_ << ",\n"
+       << "  \"real_fps\": " << std::setprecision(2) << real_fps << ",\n"
+       << "  \"fps_degraded\": " << (fps_degraded ? "true" : "false") << ",\n"
        << "  \"width\": " << w_ << ",\n"
        << "  \"height\": " << h_ << ",\n"
        << "  \"bitrate_mbps\": " << opt_.bitrate_mbps << ",\n"
@@ -764,9 +784,13 @@ void AutoRecorder::finalize_one(PendingClose&& job) {
   }
 
   completed_.fetch_add(1, std::memory_order_relaxed);
-  printf("\n[Record] 分段封口完成 %s（场次 %s 第 %d 段，%s，共 %lld 帧 / %.1fs，已对齐落盘等待上传）\n",
+  printf("\n[Record] 分段封口完成 %s（场次 %s 第 %d 段，%s，共 %lld 帧 / 标称 %.1fs / 墙钟 %.1fs / 真实 %.1f fps，已对齐落盘等待上传）\n",
          job.sid.c_str(), job.run_id.c_str(), job.segment_index, job.reason.c_str(),
-         static_cast<long long>(job.n_frames), job.n_frames / fps_);
+         static_cast<long long>(job.n_frames), frame_dur, wall_dur, real_fps);
+  if (fps_degraded) {
+    printf("[Record] 警告：分段 %s 真实帧率仅 %.1f fps（标称 %.1f fps），请检查 USB 网口速率/网线或相机状态\n",
+           job.sid.c_str(), real_fps, fps_);
+  }
   fflush(stdout);
 }
 
@@ -840,7 +864,14 @@ void AutoRecorder::write_aligned_frame(const RecItem& item) {
 
 void AutoRecorder::on_frame(const FrameResult& fr, const StatsBoard& board) noexcept {
   try {
-    const double dt = 1.0 / fps_;
+    double dt = 1.0 / fps_;
+    if (live_) {
+      const double now = now_ms();
+      if (last_frame_ms_ > 0.0 && now > last_frame_ms_) {
+        dt = std::clamp((now - last_frame_ms_) / 1000.0, 1.0 / (fps_ * 4.0), 2.0);
+      }
+      last_frame_ms_ = now;
+    }
     // 自动录制人数门控：只统计真检出(lost==0)且具备起码有效人体关键点的目标，
     // 彻底屏蔽关灯空池天窗反光/水线等 0 关键点静态误检触发录制（不影响画面叠加与统计）。
     int n_trigger = 0;

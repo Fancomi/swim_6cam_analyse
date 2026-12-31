@@ -42,18 +42,38 @@ namespace {
 constexpr int kExtraHwFrames = 13;
 /// 每路预取深度：解码与拼接重叠够用，再深只是延迟增大。
 constexpr int kLaneQueue = 3;
-/// 直播流连续读失败多少次就判定要重连。单次失败通常是 5 s 的 socket 超时
-/// （我们下发了 timeout=5s），而 30fps 的流五秒没数据已经是掉线 —— 把同一个死
-/// socket 重试几十次只是白等。**重连的代价现在只有约 1 秒**（见 reopen()），
-/// 不再是「整条链路停」，所以这个数从 20 降到 3：只用来容一次瞬时抖动。
-constexpr int kMaxReadFails = 3;
-/// 重连失败后的退避。相机重启要几十秒，退避太短只是空转（每次尝试本身还要等
-/// 最多 5 s 的连接超时），太长现场等不起。
-constexpr int kReconnectWaitMs = 1000;
-/// 直播路 pop 的等待上限。超时就让调用方用上一帧顶住 —— 一路卡住不该把整块
-/// 画布拖停。只兜「本路还没被标记不健康」的那一小段（首次读失败前最多 5 s）：
-/// 一旦标记为不健康，pop 立刻返回 Stall，不再每帧陪它等这 300 ms。
-constexpr int kLiveStallMs = 300;
+/// 直播流单次读失败（socket 4 s 超时 = 已断流 120 帧）直接判定断流重连；
+/// 仅对瞬时 AVERROR(EAGAIN) 才在本 socket 重试，避免在已死 TCP 会话上白白连等 3x5=15 秒。
+constexpr int kMaxEagainFails = 5;
+/// 重连失败后的退避上下限（指数退避：1s -> 2s -> 4s -> 8s -> 10s）。
+/// 相机重启要几十秒，退避太短只是空转（每次尝试本身还要等最多 4 s 的连接超时），
+/// 封顶 10s 则在相机恢复后也能快速接回。
+constexpr int kReconnectMinMs = 1000;
+constexpr int kReconnectMaxMs = 10000;
+/// 直播路连续解码包错误达到该阈值时重开本路解码器，防止单包花屏直接触发全量重连，
+/// 也防止损坏码流把单路解码器永久卡死。
+constexpr int kMaxDecodeErrs = 5;
+/// 单路真实等待超过该阈值仍无新帧时立刻置 stalled_，后续帧 0 ms 顶上一帧、绝不再拖慢其它 5 路；
+/// 一旦本路解出新帧立刻清零 stalled_ 恢复满速。
+constexpr int kStallMarkMs = 28;
+
+std::string json_escape_local(const std::string& s) {
+  std::string out;
+  out.reserve(s.size() + 8);
+  for (unsigned char c : s) {
+    switch (c) {
+      case '"':  out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\n': out += "\\n";  break;
+      case '\r': out += "\\r";  break;
+      case '\t': out += "\\t";  break;
+      default:
+        if (c >= 0x20) out.push_back(char(c));
+        break;
+    }
+  }
+  return out;
+}
 
 
 std::string av_msg(const std::string& what, int code) {
@@ -84,8 +104,12 @@ const char* cuvid_name(AVCodecID id) {
 void open_options(const std::string& uri, AVDictionary** opt) {
   if (!is_stream(uri)) return;
   av_dict_set(opt, "rtsp_transport", "tcp", 0);
-  av_dict_set(opt, "timeout", "5000000", 0);       // 5 s，单位微秒
-  av_dict_set(opt, "stimeout", "5000000", 0);      // 旧名，兼容老 ffmpeg
+  av_dict_set(opt, "timeout", "4000000", 0);            // 4 s socket IO 超时（微秒）
+  av_dict_set(opt, "stimeout", "4000000", 0);           // 旧名，兼容老 ffmpeg
+  // ZCam RTSP 默认附带 1536 kbps 无用 PCM 音频：只请求视频轨，直接省下 6 路约 9 Mbps 带宽并降低 CSeq 乱序风险
+  av_dict_set(opt, "allowed_media_types", "video", 0);
+  // 增大底层 TCP 接收缓冲至 4 MB，吸收 4K I 帧突发与网口瞬时抖动
+  av_dict_set(opt, "buffer_size", "4194304", 0);
 }
 
 /// 一路 NVDEC 解码线程。解出的 AVFrame 是 AV_PIX_FMT_CUDA(NV12)，data[0]/data[1]
@@ -110,15 +134,24 @@ class NvdecLane {
   /// pop 的三种结果。Stall 只会出现在直播路：它不是错误，也不是结束。
   enum class Got { Frame, End, Stall };
 
-  explicit NvdecLane(const std::string& uri)
-      : path_(uri), live_(is_stream(uri)) {
+  explicit NvdecLane(const std::string& uri, int expected_w = 0, int expected_h = 0)
+      : path_(uri), live_(is_stream(uri)), w_(expected_w), h_(expected_h) {
     int rc = av_hwdevice_ctx_create(&hw_, AV_HWDEVICE_TYPE_CUDA, "0", nullptr,
                                     AV_CUDA_USE_PRIMARY_CONTEXT);
     SWIM_CHECK(rc >= 0, av_msg("创建 CUDA 硬解上下文", rc));
     pkt_ = av_packet_alloc();
     SWIM_CHECK(pkt_ != nullptr, "分配 AVPacket 失败");
     std::string err;
-    SWIM_CHECK(try_open(err), err);
+    if (!try_open(err)) {
+      if (!live_) SWIM_CHECK(false, err);
+      // 直播相机在启动瞬间离线/重启属现场常态：严禁因此拖垮整个 6 路服务启动！
+      // 保留 LUT 约定的源尺寸，标为离线并交给本路后台线程持续指数退避重连，其余相机正常出画。
+      healthy_.store(false, std::memory_order_release);
+      stalled_.store(true, std::memory_order_release);
+      parked_ = true;
+      total_ = -1;
+      set_last_error(err);
+    }
   }
 
   ~NvdecLane() {
@@ -153,8 +186,10 @@ class NvdecLane {
     parked_ = true;
   }
 
-  /// 停线程（幂等）。worker 可能阻塞在背压等待、av_read_frame 或重连退避上。
+  /// 停线程（幂等）。先置 stop_flag_ 触发 FFmpeg AVIOInterruptCB，立刻打断阻塞在
+  /// avformat_open_input / av_read_frame 上的死相机，避免退出时每台离线相机白等 5 秒。
   void stop() noexcept {
+    stop_flag_.store(true, std::memory_order_release);
     if (!worker_.joinable()) return;
     {
       std::lock_guard<std::mutex> lk(mu_);
@@ -167,16 +202,29 @@ class NvdecLane {
 
   /// 取下一帧。Frame 时 out 归调用方所有（负责 av_frame_free）。
   /// 离线路只会给出 Frame / End（队列空就阻塞等，丢帧会与基线对不上）。
-  /// 直播路还可能给 Stall：等了 kLiveStallMs 仍无新帧，或本路正在重连。
+  /// 直播路还可能给 Stall：使用调用方传入的整帧共享截止时间 deadline，
+  /// 且本路一旦进入 stalled_ 或不健康状态，队列为空时 0 ms 立刻返回 Stall，
+  /// 彻底杜绝「单路卡顿拖垮其余 5 路掉到 2.7 fps」的放大效应。
   /// 解码线程的异常在此 rethrow。
-  Got pop(AVFrame*& out) {
+  Got pop(AVFrame*& out, std::chrono::steady_clock::time_point deadline) {
     std::unique_lock<std::mutex> lk(mu_);
     const auto ready = [this] { return !queue_.empty() || done_ || stop_; };
     if (live_) {
-      // 已知不健康时不再每帧陪它等 —— 直接顶上一帧，画布维持满帧率。
-      if (!healthy_ && queue_.empty()) return Got::Stall;
-      if (!cv_ready_.wait_for(lk, std::chrono::milliseconds(kLiveStallMs), ready))
-        return Got::Stall;
+      if (queue_.empty()) {
+        if (!healthy_.load(std::memory_order_acquire) ||
+            stalled_.load(std::memory_order_acquire))
+          return Got::Stall;
+        const auto t_start = std::chrono::steady_clock::now();
+        if (t_start >= deadline) return Got::Stall;
+        if (!cv_ready_.wait_until(lk, deadline, ready)) {
+          const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - t_start)
+                                  .count();
+          if (waited >= kStallMarkMs)
+            stalled_.store(true, std::memory_order_release);
+          return Got::Stall;
+        }
+      }
     } else {
       cv_ready_.wait(lk, ready);
     }
@@ -199,22 +247,42 @@ class NvdecLane {
   double fps()    const { return fps_; }
   int64_t total() const { return total_; }
   bool    live()  const { return live_; }
+  bool    healthy() const { return healthy_.load(std::memory_order_acquire); }
+  bool    stalled() const { return stalled_.load(std::memory_order_acquire); }
   /// 实际用上的 cuvid 解码器名（h264_cuvid / hevc_cuvid），给启动摘要用。
   const char* codec() const { return codec_ ? codec_ : "?"; }
-  int64_t reconnects() const { return reconnects_; }
+  int64_t reconnects() const { return reconnects_.load(std::memory_order_relaxed); }
   /// 解出并入队的累计帧数。无锁：只给 --show-fps 算「本路到帧率」，差一帧无碍。
-  int64_t decoded() const { return decoded_; }
+  int64_t decoded() const { return decoded_.load(std::memory_order_relaxed); }
   int64_t dropped() const {                 // 只在 live_ 下非零
     std::lock_guard<std::mutex> lk(mu_);
     return dropped_;
   }
+  std::string last_error() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return last_err_;
+  }
   const std::string& path() const { return path_; }
 
  private:
+  static int interrupt_cb(void* opaque) {
+    return static_cast<NvdecLane*>(opaque)->stop_flag_.load(std::memory_order_relaxed) ? 1 : 0;
+  }
+
+  void set_last_error(const std::string& msg) {
+    std::lock_guard<std::mutex> lk(mu_);
+    last_err_ = msg;
+  }
+
   /// 打开 demux + 解码器（可重复调用：先关掉旧的）。失败时把原因写进 err、
-  /// 不留半开状态。首次由构造函数转成异常，重连时用来决定要不要退避重试。
+  /// 不留半开状态。离线路首次由构造函数转成异常，直播路用于启动容错与断流重连。
   bool try_open(std::string& err) {
     close_input();
+    if (stop_flag_.load(std::memory_order_acquire)) return fail("已请求停止", err);
+    fmt_ = avformat_alloc_context();
+    if (!fmt_) return fail("分配 AVFormatContext 失败", err);
+    fmt_->interrupt_callback.callback = &NvdecLane::interrupt_cb;
+    fmt_->interrupt_callback.opaque   = this;
     AVDictionary* opt = nullptr;
     open_options(path_, &opt);
     int rc = avformat_open_input(&fmt_, path_.c_str(), nullptr, &opt);
@@ -254,12 +322,12 @@ class NvdecLane {
     if (rc < 0) return fail(av_msg(std::string("打开 ") + name, rc), err);
 
     const int w = st->codecpar->width, h = st->codecpar->height;
-    // 重连后分辨率变了不能接着用：LUT 按单一源尺寸烘的，混着会越界采样。
-    // 现场把相机 movfmt 从 4K 改成 1080P 就会走到这里，明确报出来。
-    if (w_ && (w != w_ || h != h_))
-      return fail(path_ + " 重连后变成 " + std::to_string(w) + "x" +
-                      std::to_string(h) + "，与首次的 " + std::to_string(w_) +
-                      "x" + std::to_string(h_) + " 不一致（LUT 按前者烘制）",
+    // 重连或延后连上时分辨率必须匹配 LUT 烘制尺寸，避免越界采样（若相机刚重启暂出 1080p，
+    // 返回失败后等待退避重连，直至相机切回 4K）。
+    if (w_ > 0 && h_ > 0 && (w != w_ || h != h_))
+      return fail(path_ + " 当前分辨率为 " + std::to_string(w) + "x" +
+                      std::to_string(h) + "，与期望的 " + std::to_string(w_) +
+                      "x" + std::to_string(h_) + " 不一致（LUT 按后者烘制）",
                   err);
     w_ = w;
     h_ = h;
@@ -267,8 +335,11 @@ class NvdecLane {
     fps_ = r.den > 0 ? double(r.num) / double(r.den) : 0.0;
     total_ = st->nb_frames > 0 ? st->nb_frames : -1;   // 直播流没有总帧数
     flushed_ = false;
-    read_fails_ = 0;
-    healthy_ = true;
+    eagain_fails_ = 0;
+    decode_errs_ = 0;
+    set_last_error({});
+    healthy_.store(true, std::memory_order_release);
+    stalled_.store(false, std::memory_order_release);
     return true;
   }
 
@@ -284,62 +355,90 @@ class NvdecLane {
     stream_ = -1;
   }
 
-  /// 掉线重连（只在直播路、只在解码线程里调）。重开 demux + 解码器，
-  /// hw device context 与 surface 池不动，所以一次成功的重连约 1 秒。
-  /// why 非空时并进首行日志（首次打开失败时用得上，掉线路径留空）。
+  /// 掉线重连（只在直播路、只在解码线程里调）。指数退避 1s -> 2s -> 4s -> 8s -> 10s，
+  /// hw device context 不动，重连成功瞬间切回直播画布；期间其余相机继续满速出画。
   /// 返回 false 表示外部要求停止。
   bool reopen(const std::string& why = {}) {
-    healthy_ = false;
-    printf("[Stitch] %s %s，开始重连（其余相机继续出画，本路用上一帧顶住）\n",
+    healthy_.store(false, std::memory_order_release);
+    stalled_.store(true, std::memory_order_release);
+    if (!why.empty()) set_last_error(why);
+    else set_last_error("连接中断，正在重连");
+    printf("[Stitch] %s %s，开始后台重连（其余相机继续出画，本路自动顶帧/留黑）\n",
            path_.c_str(), why.empty() ? "断流" : why.c_str());
     fflush(stdout);
-    for (int attempt = 1;; ++attempt) {
+    int backoff_ms = kReconnectMinMs;
+    for (int attempt = 1; !stop_flag_.load(std::memory_order_acquire); ++attempt) {
       {
         std::unique_lock<std::mutex> lk(mu_);
-        if (cv_room_.wait_for(lk, std::chrono::milliseconds(kReconnectWaitMs),
+        if (cv_room_.wait_for(lk, std::chrono::milliseconds(backoff_ms),
                               [this] { return stop_; }))
           return false;
       }
+      backoff_ms = std::min(backoff_ms * 2, kReconnectMaxMs);
       std::string err;
       if (try_open(err)) {
         ++reconnects_;
-        printf("[Stitch] %s 重连成功（第 %lld 次，尝试 %d 回）\n", path_.c_str(),
-               static_cast<long long>(reconnects_), attempt);
+        printf("[Stitch] %s 重连成功（第 %lld 次，尝试 %d 回，%dx%d %s）\n",
+               path_.c_str(), static_cast<long long>(reconnects_.load()),
+               attempt, w_, h_, codec());
         fflush(stdout);
         return true;
       }
-      // 每次都打会淹掉日志（相机重启要几十秒），按 1/5/25… 递减频率报进展
+      set_last_error(err);
+      // 每次都打会淹掉日志（相机重启要几十秒），按 1/5/10… 递减频率报进展
       if (attempt == 1 || attempt % 5 == 0) {
-        printf("[Stitch] %s 重连第 %d 次未成功: %s\n", path_.c_str(), attempt,
-               err.c_str());
+        printf("[Stitch] %s 重连第 %d 次未成功（下次退避 %.0fs）: %s\n",
+               path_.c_str(), attempt, backoff_ms / 1000.0, err.c_str());
         fflush(stdout);
       }
     }
+    return false;
   }
 
   /// 解一帧到 out（已 ref）；返回 false 表示流结束（直播路只在 stop 时如此）。
   bool decode_one(AVFrame* out) {
     for (;;) {
+      if (stop_flag_.load(std::memory_order_acquire)) return false;
+      if (!ctx_ || !fmt_) {
+        if (!live_) return false;
+        if (!reopen("解码会话未就绪")) return false;
+        continue;
+      }
       int rc = avcodec_receive_frame(ctx_, out);
       if (rc == 0) {
-        SWIM_CHECK(out->format == AV_PIX_FMT_CUDA,
-                   path_ + " 解出的不是 CUDA 帧（hw_device_ctx 没生效？）");
-        if (out->hw_frames_ctx) {
+        bool fmt_ok = (out->format == AV_PIX_FMT_CUDA);
+        std::string fmt_err;
+        if (!fmt_ok) {
+          fmt_err = path_ + " 解出的不是 CUDA 帧（hw_device_ctx 没生效？）";
+        } else if (out->hw_frames_ctx) {
           const auto* fc =
               reinterpret_cast<const AVHWFramesContext*>(out->hw_frames_ctx->data);
-          SWIM_CHECK(fc->sw_format == AV_PIX_FMT_NV12,
-                     path_ + " 像素格式为 " +
-                         (av_get_pix_fmt_name(fc->sw_format)
-                              ? av_get_pix_fmt_name(fc->sw_format)
-                              : "?") +
-                         "，拼接 kernel 只支持 8bit NV12（请把相机设为 8bit H.264/HEVC）");
+          if (fc->sw_format != AV_PIX_FMT_NV12) {
+            fmt_ok = false;
+            fmt_err = path_ + " 像素格式为 " +
+                      (av_get_pix_fmt_name(fc->sw_format)
+                           ? av_get_pix_fmt_name(fc->sw_format)
+                           : "?") +
+                      "，拼接 kernel 只支持 8bit NV12（请把相机设为 8bit H.264/HEVC）";
+          }
         }
-        read_fails_ = 0;
-        healthy_ = true;
+        if (!fmt_ok) {
+          av_frame_unref(out);
+          if (!live_) SWIM_CHECK(false, fmt_err);
+          if (!reopen(fmt_err)) return false;
+          continue;
+        }
+        eagain_fails_ = 0;
+        decode_errs_ = 0;
+        healthy_.store(true, std::memory_order_release);
         return true;
       }
-      SWIM_CHECK(rc == AVERROR(EAGAIN) || rc == AVERROR_EOF,
-                 av_msg("接收解码帧", rc));
+      if (rc != AVERROR(EAGAIN) && rc != AVERROR_EOF) {
+        if (!live_) SWIM_CHECK(false, av_msg("接收解码帧", rc));
+        // 直播单路解码器错误绝不向外抛异常拖垮其他 5 路：本路自动重开恢复
+        if (!reopen(av_msg("接收解码帧", rc))) return false;
+        continue;
+      }
       if (rc == AVERROR_EOF) {
         // 直播路的 EOF 是相机断开（RTSP 会话结束），重连而不是收摊
         if (!live_) return false;
@@ -348,18 +447,16 @@ class NvdecLane {
       }
       rc = av_read_frame(fmt_, pkt_);
       if (rc < 0) {
-        // 文件读完就是结束；直播流的读失败通常只是 socket 超时（我们下发了
-        // timeout=5s），把它当 EOF 会让整条链路在第一次网络抖动时静默停掉 ——
-        // 实测正是这样：lane 每 5 秒"结束"一次，端到端掉到 0.5 fps。
-        // 所以 live 下先重试几次容抖动，仍不行就重连（本路重开，其余路不受影响）。
+        if (stop_flag_.load(std::memory_order_acquire)) return false;
         if (live_) {
-          if (rc != AVERROR_EOF && ++read_fails_ < kMaxReadFails) {
-            printf("[Stitch] %s 读取失败(%d/%d): %s\n", path_.c_str(),
-                   read_fails_, kMaxReadFails, av_msg("read", rc).c_str());
-            fflush(stdout);
+          stalled_.store(true, std::memory_order_release);
+          if (rc == AVERROR(EAGAIN) && ++eagain_fails_ < kMaxEagainFails) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
             continue;
           }
-          if (!reopen()) return false;
+          // socket 已超时（4s 无数据）或 EOF / IO 错：立即重连，绝不在死 socket 上再连等多次超时
+          if (!reopen(rc == AVERROR_EOF ? "对端关闭连接" : av_msg("read", rc)))
+            return false;
           continue;
         }
         if (flushed_) return false;
@@ -367,30 +464,33 @@ class NvdecLane {
         avcodec_send_packet(ctx_, nullptr);     // 冲刷解码器里剩下的帧
         continue;
       }
-      read_fails_ = 0;
+      eagain_fails_ = 0;
       if (pkt_->stream_index != stream_) {
         av_packet_unref(pkt_);
         continue;
       }
       rc = avcodec_send_packet(ctx_, pkt_);
       av_packet_unref(pkt_);
-      SWIM_CHECK(rc >= 0, av_msg("送入解码器", rc));
+      if (rc < 0) {
+        if (!live_) SWIM_CHECK(false, av_msg("送入解码器", rc));
+        // 直播码流偶发坏包先丢包容错；连续损坏则重开本路解码器，绝不崩溃整机
+        if (rc == AVERROR_INVALIDDATA && ++decode_errs_ < kMaxDecodeErrs) {
+          continue;
+        }
+        if (!reopen(av_msg("送入解码器", rc))) return false;
+        continue;
+      }
     }
   }
 
   void loop() try {
-    // park() 过的路在这里补开（探完参数就把流放掉了，见 park）。开不了就走
-    // 重连那条路：现场相机上电顺序不齐是常态，不该让整条链路起不来。
+    // park() 过的路（含启动时离线延后连接的直播路）在这里补开：开不了就后台退避重连，
+    // 绝不拖垮其余相机。
     if (parked_) {
       parked_ = false;
       std::string err;
       if (!try_open(err) && !reopen(err)) return finish(nullptr);
     }
-    // 混合来源（既有直播流又有离线文件）时，离线路必须按帧率限速。
-    // 否则它们会以 200+ fps 满速解码，把 NVDEC 与 libav 内部占满，直播路的
-    // av_read_frame 拿不到调度 → socket 缓冲堆积 → 相机侧发送阻塞 →
-    // read 返回 ETIMEDOUT(-138)。已用最小复现确认：只读不解不受影响，
-    // 一旦同进程有 5 路满速 cuvid 解码，直播路 5 s 就超时一次。
     const auto period = std::chrono::duration<double, std::milli>(
         pace_ && pace_fps_ > 0 ? 1000.0 / pace_fps_ : 0.0);
     auto next_at = std::chrono::steady_clock::now();
@@ -399,8 +499,6 @@ class NvdecLane {
         next_at += std::chrono::duration_cast<std::chrono::steady_clock::duration>(period);
         std::this_thread::sleep_until(next_at);
       }
-      // 离线文件在这里背压：队列满就等消费者取走。丢帧会让结果少帧、与基线对不上。
-      // 直播流**不能**在这里等 —— 见下面 push 处的说明。
       if (!live_) {
         std::unique_lock<std::mutex> lk(mu_);
         cv_room_.wait(lk, [this] {
@@ -412,18 +510,26 @@ class NvdecLane {
         if (stop_) break;
       }
       AVFrame* f = av_frame_alloc();
-      SWIM_CHECK(f != nullptr, "分配 AVFrame 失败");
-      // 无条件解一帧：直播流靠这里的 socket 阻塞自然定速，不需要（也不能）自己睡
-      if (!decode_one(f)) {
+      if (!f) {
+        if (!live_) SWIM_CHECK(false, "分配 AVFrame 失败");
+        if (!reopen("分配 AVFrame 失败")) break;
+        continue;
+      }
+      bool ok = false;
+      try {
+        ok = decode_one(f);
+      } catch (const std::exception& e) {
+        av_frame_free(&f);
+        if (!live_ || stop_flag_.load(std::memory_order_acquire)) throw;
+        // 直播路兜底异常隔离：记日志并本路重连，绝不向外传播
+        if (!reopen(e.what())) break;
+        continue;
+      }
+      if (!ok) {
         av_frame_free(&f);
         break;
       }
       std::lock_guard<std::mutex> lk(mu_);
-      // 直播流的丢帧放在**入队时**而不是入队前。相机不会等我们，只要有一刻不读
-      // socket，TCP 接收缓冲就堆积、相机侧发送阻塞，最终 read 超时
-      // （实测 AVERROR(ETIMEDOUT)=-138，表现为整条链路先掉到 3 fps 再静默停住）。
-      // 所以 producer 永远不阻塞、不休眠：一直读一直解，满了就把最旧的一帧丢掉。
-      // 实时场景要的是最新画面，不是每一帧。
       while (int(queue_.size()) >= kLaneQueue) {
         AVFrame* old = queue_.front();
         queue_.pop();
@@ -432,11 +538,12 @@ class NvdecLane {
       }
       queue_.push(f);
       ++decoded_;
+      stalled_.store(false, std::memory_order_release);
       cv_ready_.notify_one();
     }
     finish(nullptr);
   } catch (...) {
-    // 异常在非主线程逃逸会直接 terminate，存下来交给 pop() 在调用线程重抛
+    // 离线路异常存下来交给 pop() 在调用线程重抛；直播路已在上方隔离
     finish(std::current_exception());
   }
 
@@ -461,10 +568,13 @@ class NvdecLane {
   bool    parked_ = false;                  // park() 过，等 loop() 补开
   bool    pace_ = false;                    // 离线路按帧率限速（混合来源时）
   double  pace_fps_ = 0;                    // 限速用的帧率（画布帧率，可被 --fps 覆盖）
-  int     read_fails_ = 0;                  // 连续读失败次数（live 下容忍抖动）
-  // 跨线程：解码线程写，消费者（next）读。不健康时 pop 立即返回 Stall，
-  // 不必每帧陪它等 kLiveStallMs。
+  int     eagain_fails_ = 0;                // 连续瞬时 EAGAIN 次数
+  int     decode_errs_ = 0;                 // 连续解码包错次数（live 下先跳包，超阈值重连）
+  // 跨线程：解码线程写，消费者（stitch_loop）读。不健康或卡顿(stalled_)时 pop 0 ms 立即返回 Stall，
+  // 绝不拖垮其它健康相机。
   std::atomic<bool>    healthy_{true};
+  std::atomic<bool>    stalled_{false};
+  std::atomic<bool>    stop_flag_{false};   // 供 AVIOInterruptCB 无锁轮询
   std::atomic<int64_t> reconnects_{0};      // 成功重连次数（运维要看的数）
 
   std::thread             worker_;
@@ -474,6 +584,7 @@ class NvdecLane {
   bool                    stop_ = false, done_ = false;
   int64_t                 dropped_ = 0;     // 因追不上而丢弃的帧数（只在 live_）
   std::atomic<int64_t>    decoded_{0};      // 解出并入队的帧数（--show-fps 用）
+  std::string             last_err_;
   std::exception_ptr      err_;
 };
 
@@ -612,12 +723,15 @@ class StitchFrameSource final : public FrameSource {
       printf("[Stitch] lane %d = %-6s <- %s ...\n", i, lut_->camera(i).c_str(),
              uri.c_str());
       fflush(stdout);
-      auto lane = std::make_unique<NvdecLane>(uri);
-      // 探到的实况：分辨率 / 帧率 / 编码 / 是流还是文件。现场最常问的
-      // 「我拉的到底是哪一路、多少帧率」在这一行里全了。
-      printf("[Stitch] lane %d = %-6s %dx%d %.2f fps %s %s\n", i,
-             lut_->camera(i).c_str(), lane->width(), lane->height(),
-             lane->fps(), lane->codec(), lane->live() ? "直播流" : "离线片段");
+      auto lane = std::make_unique<NvdecLane>(uri, lut_->src_w(), lut_->src_h());
+      if (lane->healthy()) {
+        printf("[Stitch] lane %d = %-6s %dx%d %.2f fps %s %s\n", i,
+               lut_->camera(i).c_str(), lane->width(), lane->height(),
+               lane->fps(), lane->codec(), lane->live() ? "直播流" : "离线片段");
+      } else {
+        printf("[Stitch] lane %d = %-6s 离线待重连（其余相机正常启动，本路暂留黑）：%s\n",
+               i, lut_->camera(i).c_str(), lane->last_error().c_str());
+      }
       fflush(stdout);
       lanes_.push_back(std::move(lane));
     }
@@ -635,11 +749,12 @@ class StitchFrameSource final : public FrameSource {
                      "x" + std::to_string(lanes_[i]->height()) + "，而 LUT 按 " +
                      std::to_string(lut_->src_w()) + "x" +
                      std::to_string(lut_->src_h()) + " 烘制");
-      if (lanes_[i]->total() <= 0) live = true;
+      if (lanes_[i]->live() || lanes_[i]->total() <= 0) live = true;
       total_ = total_ < 0 ? lanes_[i]->total()
                           : std::min(total_, lanes_[i]->total());
       fps_ = std::max(fps_, lanes_[i]->fps());
     }
+    has_live_ = live;
     if (live) total_ = -1;
     if (fps_ <= 0) fps_ = 30.0;
     // --fps 覆盖：相机侧改成 4KP29.97 后流里仍可能报 59.94（实测 ZCam 的
@@ -674,9 +789,9 @@ class StitchFrameSource final : public FrameSource {
     // -138 超时 + 重连刷屏（现场日志实测），engine 转完还得等六路各重连一次。
     // 探参数（分辨率/帧率/编码）必须在这之前做完，所以是「先探后放」。
     for (auto& lane : lanes_)
-      if (lane && lane->live()) lane->park();
+      if (lane && lane->live() && lane->healthy()) lane->park();
     if (live)
-      printf("[Stitch] 相机已探明，先松开连接；等模型就绪再开拉（避免空转堆缓冲）\n");
+      printf("[Stitch] 已连相机先松开拉流；等模型就绪后六路独立拉流与断线自愈启动\n");
     fflush(stdout);
   }
 
@@ -782,6 +897,73 @@ class StitchFrameSource final : public FrameSource {
     return s + buf;
   }
 
+  int64_t total_reconnects() const override {
+    int64_t recon = 0;
+    for (const auto& lane : lanes_)
+      if (lane && lane->live()) recon += lane->reconnects();
+    return recon;
+  }
+
+  std::vector<std::string> stream_uris() const override {
+    std::vector<std::string> out;
+    for (const auto& lane : lanes_)
+      if (lane && lane->live()) out.push_back(lane->path());
+    return out;
+  }
+
+  std::string health_json() const override {
+    int configured = 0, online = 0, reconnecting = 0, stalled_cnt = 0;
+    int64_t drops = 0, recon = 0;
+    std::string lanes_json = "[";
+    for (size_t i = 0; i < lanes_.size(); ++i) {
+      if (i) lanes_json.push_back(',');
+      const std::string& cam = lut_->camera(int(i));
+      const NvdecLane* ln = lanes_[i].get();
+      if (!ln) {
+        lanes_json += "{\"cam\":\"" + json_escape_local(cam) +
+                      "\",\"configured\":false,\"live\":false,\"online\":false,\"stalled\":false,"
+                      "\"reconnects\":0,\"drops\":0,\"decoded\":0,\"error\":\"\"}";
+        continue;
+      }
+      ++configured;
+      const bool on = ln->healthy();
+      const bool st = ln->live() && ln->stalled();
+      if (on) ++online;
+      else if (ln->live()) ++reconnecting;
+      if (on && st) ++stalled_cnt;
+      const int64_t r = ln->reconnects();
+      const int64_t d = ln->dropped();
+      if (ln->live()) {
+        recon += r;
+        drops += d;
+      }
+      char item[512];
+      snprintf(item, sizeof item,
+               "{\"cam\":\"%s\",\"configured\":true,\"live\":%s,\"online\":%s,\"stalled\":%s,"
+               "\"reconnects\":%lld,\"drops\":%lld,\"decoded\":%lld,\"error\":\"%s\"}",
+               json_escape_local(cam).c_str(),
+               ln->live() ? "true" : "false",
+               on ? "true" : "false",
+               st ? "true" : "false",
+               static_cast<long long>(r), static_cast<long long>(d),
+               static_cast<long long>(ln->decoded()),
+               json_escape_local(ln->last_error()).c_str());
+      lanes_json += item;
+    }
+    lanes_json.push_back(']');
+    const bool all_ok = configured > 0 && online == configured && stalled_cnt == 0;
+    char head[360];
+    snprintf(head, sizeof head,
+             "{\"backend\":\"nvdec-stitch\",\"live\":%s,\"healthy\":%s,"
+             "\"configured\":%d,\"online\":%d,\"reconnecting\":%d,\"stalled_lanes\":%d,"
+             "\"reconnects\":%lld,\"drops\":%lld,\"held\":%lld,\"lanes\":",
+             has_live_ ? "true" : "false", all_ok ? "true" : "false",
+             configured, online, reconnecting, stalled_cnt,
+             static_cast<long long>(recon), static_cast<long long>(drops),
+             static_cast<long long>(held_.load(std::memory_order_relaxed)));
+    return std::string(head) + lanes_json + "}";
+  }
+
  private:
   /// 给同一张 surface 再加一个引用（不拷像素）。用于「掉线时顶住的上一帧」：
   /// 它与画布环里的那一份指向同一块显存，各自 av_frame_free 独立计数。
@@ -841,12 +1023,18 @@ class StitchFrameSource final : public FrameSource {
       params.n = n;
       int fresh = 0;
       bool eof = false;
+      // 整帧 6 路共享同一个等待截止时间（30fps 下约 50 ms）：即便多路同时卡住，
+      // 整帧总等待也不会叠加成 N 倍，其余健康相机始终维持满帧率出画。
+      const int frame_budget_ms =
+          std::clamp(int(1000.0 / (fps_ > 0 ? fps_ : 30.0) * 1.5), 35, 65);
+      const auto frame_deadline =
+          std::chrono::steady_clock::now() + std::chrono::milliseconds(frame_budget_ms);
       for (int i = 0; i < n; ++i) {
         StitchLane lane = lut_->lanes_view()[size_t(i)];
         NvdecLane* src = lanes_[size_t(i)].get();
         AVFrame* f = nullptr;
         if (src) {
-          const NvdecLane::Got got = src->pop(f);
+          const NvdecLane::Got got = src->pop(f, frame_deadline);
           if (got == NvdecLane::Got::End) { eof = true; break; }
           if (got == NvdecLane::Got::Frame) ++fresh;
           else if (last_[size_t(i)]) f = ref_of(last_[size_t(i)]);
@@ -873,8 +1061,12 @@ class StitchFrameSource final : public FrameSource {
 
       if (fresh == 0) {
         ++held_;
-        std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(
-            fps_ > 0 ? 1000.0 / fps_ : 33.0));
+        const int wait_ms = int(fps_ > 0 ? 1000.0 / fps_ : 33.0);
+        std::unique_lock<std::mutex> lk(stitch_mu_);
+        if (stitch_cv_room_.wait_for(lk, std::chrono::milliseconds(std::max(1, wait_ms)),
+                                     [this] { return stitch_stop_; })) {
+          break;
+        }
       }
       launch_stitch(params, static_cast<uint8_t*>(s.canvas),
                     lut_->canvas_w(), lut_->canvas_h(), lut_->src_w(),
@@ -919,6 +1111,7 @@ class StitchFrameSource final : public FrameSource {
   // （--show-fps 的打印处）调用，单读者，不需要加锁。
   mutable double               stat_ms_ = 0;
   mutable std::vector<int64_t> stat_decoded_;
+  bool    has_live_ = false;           // 至少有一路是网络直播流
   bool    pace_ = false;               // 混合来源：离线路按帧率限速
   bool    started_ = false;            // 解码与拼接线程已起（首次 next() 时置位）
 

@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "swim/frame_source.h"
+#include "swim/hw_monitor.h"
 #include "swim/metrics.h"
 #include "swim/pipeline.h"
 #include "swim/proc.h"
@@ -582,6 +583,30 @@ class Preview {
   cv::Rect roi_;                        // 画面在 pad_ 里的位置（居中）
 };
 
+/// 非阻塞读取后台 COS 上传助手心跳文件（local_data/.cos-status.json），零跨进程耦合。
+std::string read_cos_upload_health(const std::string& record_dir) {
+  namespace fs = std::filesystem;
+  const std::string fallback =
+      "{\"alive\":false,\"ts_ms\":0,\"pending\":0,\"uploaded\":0,\"consecutive_errors\":0,\"last_error\":\"\"}";
+  try {
+    if (record_dir.empty()) return fallback;
+    fs::path p(record_dir);
+    fs::path data_root = (p.filename() == "sessions") ? p.parent_path() : p;
+    fs::path st = data_root / ".cos-status.json";
+    std::error_code ec;
+    if (!fs::is_regular_file(st, ec)) return fallback;
+    const uint64_t sz = fs::file_size(st, ec);
+    if (ec || sz == 0 || sz > 4096) return fallback;
+    std::ifstream f(st, std::ios::binary);
+    std::string raw(size_t(sz), '\0');
+    if (!f.read(raw.data(), std::streamsize(sz))) return fallback;
+    if (raw.empty() || raw.front() != '{' || raw.back() != '}') return fallback;
+    return raw;
+  } catch (...) {
+    return fallback;
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) try {
@@ -602,16 +627,24 @@ int main(int argc, char** argv) try {
   StatsBoard board(src->width(), src->height(), a.opt.ppm, src->fps(), a.opt.kpt_thr,
                    src->total() < 0 && a.json.empty());
 
+  const bool is_live_src = src->total() < 0;
   std::unique_ptr<AutoRecorder> recorder;
   if (a.rec.enabled || a.serve) {
     recorder = std::make_unique<AutoRecorder>(
-        a.rec, src->width(), src->height(), src->fps(), a.opt.ppm, a.opt.kpt_thr);
+        a.rec, src->width(), src->height(), src->fps(), a.opt.ppm, a.opt.kpt_thr, is_live_src);
     if (a.rec.enabled) {
       printf("[Record] 自动录制已启用：>=%d 人触发，<%d 人容错 %.0fs 停止，每 %.0fs 无缝分段，输出 %s（原分辨率 H.264 限 %dM）\n",
              a.rec.min_persons, a.rec.min_persons, a.rec.grace_sec,
              a.rec.segment_sec, a.rec.dir.c_str(), a.rec.bitrate_mbps);
       fflush(stdout);
     }
+  }
+
+  std::unique_ptr<HardwareMonitor> hw_mon;
+  if (a.serve || a.rec.enabled || is_live_src) {
+    hw_mon = std::make_unique<HardwareMonitor>(
+        is_live_src, src->stream_uris(), src->fps(),
+        [sptr = src.get()] { return sptr ? sptr->total_reconnects() : 0; });
   }
 
   std::atomic<WebServer*> web_ptr{nullptr};
@@ -662,6 +695,29 @@ int main(int argc, char** argv) try {
                (rptr && rptr->is_recording()) ? "true" : "false",
                (rptr && rptr->auto_enabled()) ? "true" : "false");
       return std::string(buf);
+    };
+    cb.health_json = [sptr = src.get(), rptr = recorder.get(), hptr = hw_mon.get(),
+                      &web_ptr, rec_dir = a.rec.dir] {
+      try {
+        const std::string conn_j = sptr ? sptr->health_json() : "{\"healthy\":false}";
+        const std::string rec_j  = rptr ? rptr->status_json()
+                                        : "{\"state\":\"disabled\",\"healthy\":true,\"recording\":false}";
+        auto* w = web_ptr.load(std::memory_order_acquire);
+        const std::string pb_j   = w ? w->playback_health_json() : "{\"healthy\":true}";
+        const std::string up_j   = read_cos_upload_health(rec_dir);
+        const std::string hw_j   = hptr ? hptr->health_json() : "{\"healthy\":true,\"alerts\":[]}";
+        const auto ts_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::system_clock::now().time_since_epoch())
+                               .count();
+        return std::string("{\"ts_ms\":") + std::to_string(ts_ms) +
+               ",\"connection\":" + conn_j +
+               ",\"recording\":" + rec_j +
+               ",\"playback\":" + pb_j +
+               ",\"upload\":" + up_j +
+               ",\"hardware\":" + hw_j + "}";
+      } catch (...) {
+        return std::string("{\"ts_ms\":0,\"error\":\"health_unavailable\"}");
+      }
     };
     cb.request_stop = [&pipe] {
       printf("\n[Service] 收到本机优雅停机请求，正在收尾…\n");
@@ -762,6 +818,8 @@ int main(int argc, char** argv) try {
   cv::Mat follow;                       // 跟随裁切的落点，copyTo 复用不重复分配
   const double t0 = now_ms();
   double last_log = t0;
+  double last_hb  = t0;
+  int64_t last_hb_frames = 0;
   // 在 Sink 里首帧惰性构造：窗口必须由 pump 它的线程（后处理线程）创建
   std::unique_ptr<Preview> preview;
   bool quit = false;
@@ -774,63 +832,113 @@ int main(int argc, char** argv) try {
   std::signal(SIGTERM, posix_sig_handler);
 #endif
 
+  // 各下游模块（录制 / 看板推流 / 预览 / 离线导出）相互隔离：任一模块异常只记日志并自降级，
+  // 绝不向外抛异常拖垮其他三个模块或主分析循环。
+  double last_web_err_ms = 0.0;
   pipe.run(*src, [&](const FrameResult& fr) {
+    if (hw_mon) hw_mon->on_frame(fr.index + 1);
     // 每帧快照一次选中 id：避免同帧内 update / follow_rect / json 读到不同的并发值
     const int sel = web ? web->selected() : -1;
     // ghost 占位框（lost>0）只参与渲染：人次、track 汇总与 --dump 一律只认真检出，
     // 于是加不加 --ghost，[Summary] 与 CSV 都逐字节不变（见 Person::lost）。
     board.update(fr, (now_ms() - t0) / 1000.0, sel);
-    // 自动/手动对齐录制排在原地 draw() 之前：录下未画死框的干净原分辨率画布 + 逐帧对齐分析
+    // 1) 独立异步录制模块（内部已 noexcept + 有界缓冲 + 独立写盘线程 + 自愈）
     if (recorder) recorder->on_frame(fr, board);
-    if (dump.is_open())
-      for (const auto& p : fr.persons) {
-        if (p.lost) continue;
-        dump << fr.index << ',' << p.track_id << ',' << p.x1 << ',' << p.y1
-             << ',' << p.x2 << ',' << p.y2 << ',' << p.conf;
-        for (int k = 0; k < kNumKpts; ++k)
-          dump << ',' << p.kpts[k * 2] << ',' << p.kpts[k * 2 + 1] << ','
-               << p.scores[k];
-        dump << '\n';
+
+    // 2) 独立 CSV 导出（异常只停导出，不连累录制与看板）
+    if (dump.is_open()) {
+      try {
+        for (const auto& p : fr.persons) {
+          if (p.lost) continue;
+          dump << fr.index << ',' << p.track_id << ',' << p.x1 << ',' << p.y1
+               << ',' << p.x2 << ',' << p.y2 << ',' << p.conf;
+          for (int k = 0; k < kNumKpts; ++k)
+            dump << ',' << p.kpts[k * 2] << ',' << p.kpts[k * 2 + 1] << ','
+                 << p.scores[k];
+          dump << '\n';
+        }
+        if (!dump.good()) throw std::runtime_error("CSV 写入失败");
+      } catch (const std::exception& e) {
+        fprintf(stderr, "\n[Dump] 导出异常（已停导出，不影响分析与录制）: %s\n", e.what());
+        fflush(stderr);
+        dump.close();
       }
+    }
     const size_t n_real = size_t(board.now_real());
 
     if (fr.bgr) {
       cv::Mat img(fr.h, fr.w, CV_8UC3, const_cast<uint8_t*>(fr.bgr));
       // 首帧原样落盘必须最先做：下面的 draw 是在整帧上原地画的
       if (!a.dump_canvas.empty() && fr.index == 0) {
-        SWIM_CHECK(cv::imwrite(a.dump_canvas, img), "无法写入 " + a.dump_canvas);
-        printf("[Output] 首帧画布 %s (%dx%d)\n", a.dump_canvas.c_str(), fr.w, fr.h);
+        try {
+          SWIM_CHECK(cv::imwrite(a.dump_canvas, img), "无法写入 " + a.dump_canvas);
+          printf("[Output] 首帧画布 %s (%dx%d)\n", a.dump_canvas.c_str(), fr.w, fr.h);
+        } catch (const std::exception& e) {
+          fprintf(stderr, "\n[Output] 首帧落盘失败（不影响后续分析）: %s\n", e.what());
+          fflush(stderr);
+        }
       }
-      // 看板拿的是**未标注**的原图：三个叠加层由前端按 /meta 的口径重绘。
-      // 排在 writer 之前，否则推出去的画面会带上 CPU 画的框。
+      // 3) 独立实时看板画面推流（异常隔离，不拖垮录制与分析）
       if (web) {
-        if (web->wants_canvas()) web->publish_canvas(fr.bgr, fr.w, fr.h);
-        int x, y, w, h;
-        // 切入跟随视角的过渡帧可能仍是 GPU 缩小图，仅在原图尺寸就绪时裁切避免越界
-        if (fr.w == src->width() && fr.h == src->height() &&
-            web->wants_follow() && board.follow_rect(sel, x, y, w, h)) {
-          img(cv::Rect(x, y, w, h)).copyTo(follow);   // ROI 不连续，须拷成 packed
-          web->publish_follow(follow.data, w, h);
+        try {
+          if (web->wants_canvas()) web->publish_canvas(fr.bgr, fr.w, fr.h);
+          int x, y, w, h;
+          // 切入跟随视角的过渡帧可能仍是 GPU 缩小图，仅在原图尺寸就绪时裁切避免越界
+          if (fr.w == src->width() && fr.h == src->height() &&
+              web->wants_follow() && board.follow_rect(sel, x, y, w, h)) {
+            img(cv::Rect(x, y, w, h)).copyTo(follow);   // ROI 不连续，须拷成 packed
+            web->publish_follow(follow.data, w, h);
+          }
+        } catch (const std::exception& e) {
+          const double now = now_ms();
+          if (now - last_web_err_ms >= 5000.0) {
+            last_web_err_ms = now;
+            fprintf(stderr, "\n[Web] 画面推流异常（已隔离）: %s\n", e.what());
+            fflush(stderr);
+          }
         }
       }
-      // 预览次之：它要的是未画过的原图（缩小后再画，字才不糊），
-      // 而 writer 的 draw 是在整帧上原地画的。
+      // 4) 独立本地预览窗口
       if (a.preview && !quit) {
-        if (!preview) preview = std::make_unique<Preview>(fr.w, fr.h, a.preview_scale);
-        if (!preview->show(img, fr, board, a.opt.kpt_thr, a.ov, a.opt.ppm)) {
+        try {
+          if (!preview) preview = std::make_unique<Preview>(fr.w, fr.h, a.preview_scale);
+          if (!preview->show(img, fr, board, a.opt.kpt_thr, a.ov, a.opt.ppm)) {
+            quit = true;
+            printf("\n[Preview] 收到退出键，停止取帧（已入队的帧仍会处理完）\n");
+            pipe.request_stop();
+          }
+        } catch (const std::exception& e) {
+          fprintf(stderr, "\n[Preview] 本地预览异常（已关闭预览，不影响分析与录制）: %s\n", e.what());
+          fflush(stderr);
+          preview.reset();
           quit = true;
-          printf("\n[Preview] 收到退出键，停止取帧（已入队的帧仍会处理完）\n");
-          pipe.request_stop();
         }
       }
+      // 5) 独立离线 --out 写盘（异常只关闭 --out，不影响直播看板与自动录制）
       if (writer) {
-        draw(img, fr, board, a.opt.kpt_thr, a.ov, a.opt.ppm);
-        writer->write(img);
+        try {
+          draw(img, fr, board, a.opt.kpt_thr, a.ov, a.opt.ppm);
+          writer->write(img);
+        } catch (const std::exception& e) {
+          fprintf(stderr, "\n[Writer] 离线输出写入异常（已停止 --out，不影响实时服务）: %s\n", e.what());
+          fflush(stderr);
+          writer.reset();
+        }
       }
     }
     // 统计流最后推：此时 board 已含本帧，前端的叠加层与画面同属一帧。
-    // 没人订阅就连 JSON 都不拼（每帧 17×N 个关键点，是笔真开销）。
-    if (web && web->wants_stats()) web->publish_stats(board.json(sel));
+    if (web && web->wants_stats()) {
+      try {
+        web->publish_stats(board.json(sel));
+      } catch (const std::exception& e) {
+        const double now = now_ms();
+        if (now - last_web_err_ms >= 5000.0) {
+          last_web_err_ms = now;
+          fprintf(stderr, "\n[Web] 统计推送异常（已隔离）: %s\n", e.what());
+          fflush(stderr);
+        }
+      }
+    }
     if (a.show_fps && now_ms() - last_log > 1000) {
       const double el = (now_ms() - t0) / 1000.0;
       char gh[16] = "";
@@ -843,9 +951,28 @@ int main(int argc, char** argv) try {
       fflush(stdout);
       last_log = now_ms();
     }
+    // 每 5 分钟打印一条独立换行的运行心跳（含区间真实帧率与网卡硬件摘要，供本地与远端日志追踪）
+    if ((a.serve || a.rec.enabled) && now_ms() - last_hb >= 300000.0) {
+      const double now_hb = now_ms();
+      const double win_s = (now_hb - last_hb) / 1000.0;
+      const int64_t cur_n = fr.index + 1;
+      const double win_fps = win_s > 0 ? double(cur_n - last_hb_frames) / win_s : 0.0;
+      const double el = (now_hb - t0) / 1000.0;
+      last_hb = now_hb;
+      last_hb_frames = cur_n;
+      const std::string hw_txt = hw_mon ? hw_mon->compact_status() : std::string();
+      printf("\n[Health] elapsed=%.0fs frames=%lld fps=%.1f avg_fps=%.1f persons=%zu recording=%s %s %s\n",
+             el, static_cast<long long>(cur_n), win_fps,
+             el > 0 ? double(cur_n) / el : 0.0,
+             n_real,
+             (recorder && recorder->is_recording()) ? "on" : "off",
+             src->status().c_str(), hw_txt.c_str());
+      fflush(stdout);
+    }
   });
 
   g_active_pipe.store(nullptr);
+  if (hw_mon) hw_mon->stop();
   const double total = now_ms() - t0;
   printf("\n");
   if (recorder) recorder->finish();     // 优雅收尾未结束的录制（写完 moov 与 session.json）

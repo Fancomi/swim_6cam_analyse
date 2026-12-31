@@ -89,11 +89,24 @@ Proc::Proc(const std::string& cmd, Mode mode, unsigned buf_bytes) : mode_(mode) 
 
 Proc::~Proc() { close(); }
 
-int Proc::close() {
+void Proc::terminate() noexcept {
+#ifdef _WIN32
+  std::lock_guard<std::mutex> lk(proc_mu_);
+  if (proc_) {
+    TerminateProcess(static_cast<HANDLE>(proc_), 1);
+  }
+#endif
+}
+
+int Proc::close(int write_wait_ms) {
   if (!f_) return 0;                // 幂等：已收过
 #ifdef _WIN32
-  auto h = static_cast<HANDLE>(proc_);
-  proc_ = nullptr;
+  HANDLE h = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(proc_mu_);
+    h = static_cast<HANDLE>(proc_);
+    proc_ = nullptr;
+  }
   FILE* f = f_;
   f_ = nullptr;
   // 构造成功时 f_ 与 proc_ 必然同时非空，这里只是别让手滑改坏时传 nullptr 进内核
@@ -106,11 +119,13 @@ int Proc::close() {
     fclose(f);
     return code;
   }
-  // 写模式相反：先 fclose 让子进程读到 EOF（ffmpeg 要靠它写完 moov），再无限期等。
-  // 这里不能设超时：收尾耗时取决于它还压着多少帧没编码，等不够就是把视频写坏。
+  // 写模式相反：先 fclose 让子进程读到 EOF（ffmpeg 要靠它写完 moov），再等待收尾。
+  // write_wait_ms < 0 表示无限等；给正值时可防坏掉的编码子进程把停机永远挂死。
   fclose(f);
-  return reap(h, INFINITE);
+  const DWORD wait_ms = write_wait_ms > 0 ? DWORD(write_wait_ms) : INFINITE;
+  return reap(h, wait_ms);
 #else
+  (void)write_wait_ms;
   FILE* f = f_;
   f_ = nullptr;
   const int st = pclose(f);          // pclose 自身就是「关管道 + waitpid」

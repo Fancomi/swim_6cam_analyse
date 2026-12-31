@@ -222,6 +222,10 @@ try {
         foreach ($rel in $names) {
             $src = Join-Path $stage ($rel -replace '/', '\')
             $dst = Join-Path $root  ($rel -replace '/', '\')
+            # 模型 OTA 文件内容未变时跳过覆盖，保留原 mtime 以免触发现场显卡重复耗时 6 分钟重烘 TensorRT engine
+            if ($rel -match '^(?i)model_updates/' -and (Test-Path -LiteralPath $dst -PathType Leaf) -and ((Get-Sha256 $dst) -ceq (Get-Sha256 $src))) {
+                continue
+            }
             $bak = $null
             if (Test-Path -LiteralPath $dst -PathType Leaf) {
                 $bak = Join-Path $backupDir ($rel -replace '/', '\')

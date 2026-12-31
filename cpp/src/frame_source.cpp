@@ -3,6 +3,8 @@
 #include <opencv2/opencv.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -71,16 +73,41 @@ class PrefetchSource : public FrameSource {
   int64_t total()  const override { return total_; }
   const char* backend() const override { return label_.c_str(); }
 
+  std::string health_json() const override {
+    const bool on = online_.load(std::memory_order_relaxed);
+    char buf[256];
+    snprintf(buf, sizeof buf,
+             "{\"backend\":\"%s\",\"live\":%s,\"healthy\":%s,"
+             "\"configured\":1,\"online\":%d,\"reconnecting\":%d,"
+             "\"reconnects\":%lld,\"drops\":0,\"held\":0}",
+             name_.c_str(), is_live_ ? "true" : "false", on ? "true" : "false",
+             on ? 1 : 0, (is_live_ && !on) ? 1 : 0,
+             static_cast<long long>(reconnects_.load(std::memory_order_relaxed)));
+    return buf;
+  }
+
+  int64_t total_reconnects() const override {
+    return reconnects_.load(std::memory_order_relaxed);
+  }
+  std::vector<std::string> stream_uris() const override {
+    if (!is_live_ || live_uri_.empty()) return {};
+    return {live_uri_};
+  }
+
  protected:
   /// 子类构造末尾调用：此时宽高已知才能算 bytes_，也才允许起线程
   /// （线程要调用子类的 read_into，早于子类构造完成即为未定义行为）。
-  void start(int w, int h, double fps, int64_t total, int ring, bool prefetch) {
+  void start(int w, int h, double fps, int64_t total, int ring, bool prefetch,
+             bool is_live = false, std::string live_uri = {}) {
     SWIM_CHECK(w > 0 && h > 0, "输入尺寸非法");
     // ring<2 时背压谓词 queue_.size() < ring-1 恒为假 → 解码线程永久等待
     SWIM_CHECK(ring >= 2, "ring 须 >= 2");
     w_ = w; h_ = h;
     fps_ = fps > 0 ? fps : 30.0;      // 流媒体常读不到帧率
     total_ = total > 0 ? total : -1;
+    is_live_ = is_live;
+    live_uri_ = std::move(live_uri);
+    online_.store(true, std::memory_order_relaxed);
     ring_n_ = ring;
     prefetch_ = prefetch;
     bytes_ = size_t(w_) * h_ * 3;
@@ -103,9 +130,9 @@ class PrefetchSource : public FrameSource {
 
   /// 子类析构第一件事必须调用它（幂等）：停掉线程，之后才能安全销毁子类自己的
   /// 解码器/管道 —— worker 调的是子类的 read_into，子类先没了就是纯虚调用崩溃。
-  /// worker 可能正阻塞在 read_into 的 fread/cap_.read 上，要等它读完当前一帧
-  /// （离线文件是毫秒级；live 流断流时取决于底层超时，与原实现一致）。
   void shutdown() {
+    stop_flag_.store(true, std::memory_order_release);
+    interrupt();
     if (!worker_.joinable()) return;
     {   // stop_ 必须在锁内置位：否则 worker 刚求完谓词、还没 wait 时
         // notify 会丢失（lost wakeup），join 永久阻塞
@@ -117,10 +144,31 @@ class PrefetchSource : public FrameSource {
     worker_.join();
   }
 
+  /// 子类可选覆盖：在 shutdown() 时主动打断阻塞在读管道上的网络流。
+  virtual void interrupt() noexcept {}
+
+  bool is_stopping() const noexcept {
+    return stop_flag_.load(std::memory_order_acquire);
+  }
+
+  /// 可中断退避休眠（每 100 ms 检查一次停机标记）。返回 false 表示收到停机。
+  bool wait_backoff_ms(int ms) const {
+    for (int left = ms; left > 0; left -= 100) {
+      if (is_stopping()) return false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(std::min(left, 100)));
+    }
+    return !is_stopping();
+  }
+
   /// 填一帧 BGR24（恰好 bytes_ 字节）进 dst；返回 false 表示流结束。
   virtual bool read_into(void* dst) = 0;
 
-  size_t bytes_ = 0;                  // 一帧字节数，供 read_into 用
+  size_t                bytes_ = 0;       // 一帧字节数，供 read_into 用
+  bool                  is_live_ = false;
+  std::string           live_uri_;
+  std::atomic<bool>     online_{true};
+  std::atomic<int64_t>  reconnects_{0};
+  std::atomic<bool>     stop_flag_{false};
 
  private:
   /// 解一帧到锁页缓冲并把 H2D 入队（不等它完成）。idx_ 只被「worker 或 next()」
@@ -201,8 +249,8 @@ class PrefetchSource : public FrameSource {
 std::string stream_opts(const std::string& uri) {
   if (!is_stream(uri)) return "";
   if (uri.rfind("rtsp://", 0) == 0 || uri.rfind("rtsps://", 0) == 0)
-    return "-rtsp_transport tcp -timeout 5000000 ";
-  return "-rw_timeout 5000000 ";
+    return "-rtsp_transport tcp -allowed_media_types video -buffer_size 4194304 -timeout 4000000 ";
+  return "-rw_timeout 4000000 ";
 }
 
 /// ffprobe 探到的流信息。ok=false 表示不可用（ffprobe 缺失/字段缺失/尺寸非法），
@@ -269,40 +317,88 @@ class FfmpegSource final : public PrefetchSource {
   FfmpegSource(const std::string& uri, const Probe& pr, bool rot180, int ring,
                bool prefetch)
       : PrefetchSource("ffmpeg-pipe"),
-        // -noautorotate：保证输出帧尺寸恒等于 ffprobe 报的 stream 宽高。带旋转元数据
-        // 时自动旋转会输出 h×w（字节数相同！），按 w×h 解读就是整帧错切且无从察觉。
-        // stream_opts 里的 rtsp_transport=tcp 对直播流是必需的，见那里的注释。
-        // 180° 定向交给子进程的滤镜（vflip 只是把 linesize 取负，零拷贝；hflip 是
-        // SIMD 行内反转），与本进程的 GPU 推理天然并行，且不多占一分显存带宽 ——
-        // 这条路没有 mesh 可改，解码器就是唯一「本来就要过一遍像素」的地方。
-        pipe_("ffmpeg -hide_banner -loglevel error -nostdin -noautorotate " +
-                  stream_opts(uri) + "-i \"" + uri + "\" -map 0:v:0 -an" +
-                  (rot180 ? " -vf hflip,vflip" : "") +
-                  " -f rawvideo -pix_fmt bgr24 pipe:1",
-              Proc::Mode::Read, 128u << 20) {   // 128 MB 缓冲，理由见 proc.h
-    SWIM_CHECK(bool(pipe_), "无法启动 ffmpeg 解码管道（PATH 里有 ffmpeg 吗？）");
-    start(pr.w, pr.h, pr.fps, pr.total, ring, prefetch);
+        cmd_("ffmpeg -hide_banner -loglevel error -nostdin -noautorotate " +
+             stream_opts(uri) + "-i \"" + uri + "\" -map 0:v:0 -an" +
+             (rot180 ? " -vf hflip,vflip" : "") +
+             " -f rawvideo -pix_fmt bgr24 pipe:1"),
+        live_(is_stream(uri)) {
+    pipe_ = std::make_unique<Proc>(cmd_, Proc::Mode::Read, 128u << 20);
+    SWIM_CHECK(pipe_ && bool(*pipe_), "无法启动 ffmpeg 解码管道（PATH 里有 ffmpeg 吗？）");
+    start(pr.w, pr.h, pr.fps, pr.total, ring, prefetch, live_, uri);
   }
-  // 先停线程再关管道：worker 可能正阻塞在 fread 上
+  // 先停线程再关管道：shutdown() 会先调用 interrupt() 打断阻塞在 fread 上的直播子进程
   ~FfmpegSource() override { shutdown(); }
 
  private:
-  bool read_into(void* dst) override {
-    // 管道会短读：一次 fread 不保证读满一帧，必须循环累加。
-    // 单次请求上限 kChunk 是实测调出来的：一次性请求整帧 31.5 MB 反而只有
-    // 约 760 MB/s，按 1 MB 分次请求约 1.4 GB/s。
+  void interrupt() noexcept override {
+    std::lock_guard<std::mutex> lk(pipe_mu_);
+    if (pipe_) pipe_->terminate();
+  }
+
+  bool read_once(void* dst) {
+    FILE* f = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(pipe_mu_);
+      f = pipe_ ? pipe_->file() : nullptr;
+    }
+    if (!f) return false;
     auto* p = static_cast<uint8_t*>(dst);
     for (size_t got = 0; got < bytes_;) {
+      if (is_stopping()) return false;
       const size_t want = std::min(bytes_ - got, kChunk);
-      const size_t k = fread(p + got, 1, want, pipe_.file());
-      if (k == 0) return false;       // EOF 或出错；不完整帧按流结束丢弃
+      const size_t k = fread(p + got, 1, want, f);
+      if (k == 0) return false;       // EOF 或出错；不完整帧丢弃
       got += k;
     }
     return true;
   }
 
+  bool read_into(void* dst) override {
+    if (read_once(dst)) {
+      online_.store(true, std::memory_order_relaxed);
+      return true;
+    }
+    if (!live_ || is_stopping()) return false;
+
+    // 直播流断流自愈：指数退避重建解码管道，不因单次网络抖动拖垮整个分析与看板
+    online_.store(false, std::memory_order_relaxed);
+    printf("\n[Source] 直播流中断，开始自动重连…\n");
+    fflush(stdout);
+    int backoff_ms = 1000;
+    for (int attempt = 1; !is_stopping(); ++attempt) {
+      {
+        std::lock_guard<std::mutex> lk(pipe_mu_);
+        pipe_.reset();
+      }
+      if (!wait_backoff_ms(backoff_ms)) return false;
+      backoff_ms = std::min(backoff_ms * 2, 10000);
+      auto next_pipe = std::make_unique<Proc>(cmd_, Proc::Mode::Read, 128u << 20);
+      if (!next_pipe || !bool(*next_pipe)) continue;
+      {
+        std::lock_guard<std::mutex> lk(pipe_mu_);
+        pipe_ = std::move(next_pipe);
+      }
+      if (read_once(dst)) {
+        const int64_t n = reconnects_.fetch_add(1, std::memory_order_relaxed) + 1;
+        online_.store(true, std::memory_order_relaxed);
+        printf("\n[Source] 直播流重连成功（第 %lld 次，尝试 %d 回）\n",
+               static_cast<long long>(n), attempt);
+        fflush(stdout);
+        return true;
+      }
+      if (attempt == 1 || attempt % 5 == 0) {
+        printf("\n[Source] 直播流第 %d 次重连未成功，继续退避重试…\n", attempt);
+        fflush(stdout);
+      }
+    }
+    return false;
+  }
+
   static constexpr size_t kChunk = 1u << 20;
-  Proc pipe_;
+  std::string           cmd_;
+  bool                  live_ = false;
+  std::mutex            pipe_mu_;
+  std::unique_ptr<Proc> pipe_;
 };
 
 /// OpenCV 解码 + H2D。VideoCapture 同时支持文件与 rtsp/rtmp，因此离线与 live
@@ -318,28 +414,58 @@ class FfmpegSource final : public PrefetchSource {
 class CpuSource final : public PrefetchSource {
  public:
   CpuSource(const std::string& uri, double fps, int ring, bool prefetch)
-      : PrefetchSource("opencv") {
+      : PrefetchSource("opencv"), uri_(uri), live_(is_stream(uri)) {
     SWIM_CHECK(cap_.open(uri), "无法打开输入 " + uri);
     const double n = cap_.get(cv::CAP_PROP_FRAME_COUNT);
     start(int(cap_.get(cv::CAP_PROP_FRAME_WIDTH)),
           int(cap_.get(cv::CAP_PROP_FRAME_HEIGHT)),
           fps > 0 ? fps : cap_.get(cv::CAP_PROP_FPS),
           n > 0 ? int64_t(n) : -1,          // 流媒体读不到帧数
-          ring, prefetch);
+          ring, prefetch, live_, uri);
   }
   ~CpuSource() override { shutdown(); }     // 先停线程再释放 cap_
 
  private:
-  bool read_into(void* dst) override {
+  bool read_once(void* dst) {
     if (!cap_.read(mat_) || mat_.empty()) return false;
-    SWIM_CHECK(mat_.isContinuous() && mat_.type() == CV_8UC3, "帧格式非 BGR8 连续");
-    // 尺寸必须与首帧一致：分辨率中途变化时 mat_ 会小于 bytes_，
-    // 不查就是照着 bytes_ 越界读（原实现的隐患）。
-    SWIM_CHECK(mat_.total() * 3 == bytes_, "帧尺寸与首帧不一致");
+    if (!mat_.isContinuous() || mat_.type() != CV_8UC3 || mat_.total() * 3 != bytes_) {
+      if (live_) return false;
+      SWIM_CHECK(mat_.isContinuous() && mat_.type() == CV_8UC3, "帧格式非 BGR8 连续");
+      SWIM_CHECK(mat_.total() * 3 == bytes_, "帧尺寸与首帧不一致");
+    }
     std::memcpy(dst, mat_.data, bytes_);      // VideoCapture 只能写自己的 Mat
     return true;
   }
 
+  bool read_into(void* dst) override {
+    if (read_once(dst)) {
+      online_.store(true, std::memory_order_relaxed);
+      return true;
+    }
+    if (!live_ || is_stopping()) return false;
+
+    online_.store(false, std::memory_order_relaxed);
+    printf("\n[Source] OpenCV 直播流中断，开始自动重连…\n");
+    fflush(stdout);
+    int backoff_ms = 1000;
+    for (int attempt = 1; !is_stopping(); ++attempt) {
+      cap_.release();
+      if (!wait_backoff_ms(backoff_ms)) return false;
+      backoff_ms = std::min(backoff_ms * 2, 10000);
+      if (cap_.open(uri_) && read_once(dst)) {
+        const int64_t n = reconnects_.fetch_add(1, std::memory_order_relaxed) + 1;
+        online_.store(true, std::memory_order_relaxed);
+        printf("\n[Source] OpenCV 直播流重连成功（第 %lld 次，尝试 %d 回）\n",
+               static_cast<long long>(n), attempt);
+        fflush(stdout);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  std::string      uri_;
+  bool             live_ = false;
   cv::VideoCapture cap_;
   cv::Mat          mat_;
 };

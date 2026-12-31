@@ -42,6 +42,21 @@ input[type=checkbox]{accent-color:var(--acc);width:13px;height:13px}
 .rec-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#6e7681;margin-right:5px}
 .rec-dot.on{background:#f85149;box-shadow:0 0 6px #f85149}
 .rec-dot.arm{background:#3fb950}
+.rec-dot.warn{background:#e3b341;box-shadow:0 0 6px #e3b341}
+.hpill{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border:1px solid var(--line);
+       border-radius:12px;font-size:11px;color:var(--dim);white-space:nowrap;cursor:default}
+.hpill i{display:inline-block;width:7px;height:7px;border-radius:50%;background:#6e7681}
+.hpill.ok{border-color:#238636;color:#3fb950}.hpill.ok i{background:#3fb950}
+.hpill.warn{border-color:#9e6a03;color:#e3b341}.hpill.warn i{background:#e3b341}
+.hpill.err{border-color:#da3633;color:#ff7b72}.hpill.err i{background:#f85149}
+#hw-alert{display:none;align-items:center;gap:10px;padding:6px 14px;border-bottom:1px solid #9e6a03;
+          background:#2b2111;color:#f2cc60;font-size:12px;flex:none}
+#hw-alert.err{border-bottom-color:#da3633;background:#311417;color:#ffa198}
+#hw-alert b{font-weight:600;white-space:nowrap}
+#hw-alert .hw-msg{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#hw-alert button{background:none;border:1px solid currentColor;color:inherit;border-radius:4px;
+                 padding:1px 8px;font:11px inherit;cursor:pointer;opacity:.82;white-space:nowrap}
+#hw-alert button:hover{opacity:1}
 #rec-box{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--dim);white-space:nowrap}
 
 main{flex:1;display:grid;gap:8px;padding:8px;min-height:0}
@@ -215,10 +230,12 @@ R"HTML(<header>
     <label title="现场达到触发人数时自动录制并保存对齐分析"><input type="checkbox" id="rec-auto">自动录</label>
     <button class="btn" id="rec-btn">开始录制</button>
   </span>
+  <span id="health-pill" class="hpill" title="连接 / 录制 / 播放 / 上传 / 硬件网络独立运行状态"><i></i>检测中</span>
   <span id="hud">连接中…</span>
   <button class="btn" id="upd" style="display:none">软件更新</button>
   <button class="btn" id="fs">全屏</button>
 </header>
+<div id="hw-alert" role="alert"><b id="hw-alert-tag">⚠ 硬件/网络告警</b><span class="hw-msg" id="hw-alert-msg"></span><button type="button" id="hw-alert-hide">暂隐</button></div>
 <main id="app" class="live-pan">
   <section class="stage" id="stage">
     <img id="cv" alt=""><canvas id="co"></canvas><span class="tag">CANVAS</span>
@@ -448,55 +465,56 @@ function drawPerson(g, p, V) {
   }
 }
 
-// ── 实时渲染（回放模式下完全休眠，彻底释放主线程）────────────────────────
+// ── 实时渲染（回放模式下完全休眠，彻底释放主线程；异常隔离防死循环）──────────
 let dirty = true;
 function render() {
   requestAnimationFrame(render);
   if (srcMode !== 'live' || !meta || !S || !dirty) return;
   dirty = false;
-
-  const box = $('#stage'), r = fitRect(box, meta.w, meta.h), g = prep(co, box);
-  g.save();
-  g.translate(r.x, r.y);
-  if (SW.c.grid) drawGrid(g, r.s, 0, meta.w, 0);
-  const V = {s: r.s, tx: 0, ty: 0, thick: 1.4, sw: SW.c};
-  for (const p of [...S.p].sort((a, b) => (a.id === sel) - (b.id === sel))) {
-    g.globalAlpha = p.g ? .55 : 1;
-    drawPerson(g, p, V);
-  }
-  g.globalAlpha = 1;
-  g.restore();
-
-  const followId = S.sel ? S.sel.id : -1;
-  if (viewMode === 'solo') {
-    autoFollow();
-    const fbox = $('#fstage'), rc = S.sel && S.sel.rect;
-    $('#ftip').style.display = rc ? 'none' : '';
-    const who = S.sel ? ptag(S.sel.lane, S.sel.slot, '跟随目标') + '已离场，' : '';
-    $('#ftip').textContent = !SW.f.auto
-      ? (who ? who + '等待重新出现' : '在全景画面中点击一名运动员即可跟随')
-      : who + (S.all.hotid >= 0 ? '正在接管近期最快的人'
-             : S.all.now > 0    ? '正在挑选跟随目标…'
-                                : '全场暂无人在场，有人入场即自动跟随');
-    const fg = prep(fo, fbox);
-    if (rc) {
-      const fr = fitRect(fbox, rc[2], rc[3]);
-      fg.save();
-      fg.translate(fr.x - rc[0] * fr.s, fr.y - rc[1] * fr.s);
-      if (SW.f.grid) drawGrid(fg, fr.s, rc[0], rc[2], S.sel.lane);
-      const FV = {s: fr.s, tx: 0, ty: 0, thick: 2.2, sw: SW.f,
-                  fix: [rc[0], rc[1]], solo: 1};
-      for (const p of S.p)
-        if (p.id === followId) drawPerson(fg, p, FV);
-      fg.restore();
+  try {
+    const box = $('#stage'), r = fitRect(box, meta.w, meta.h), g = prep(co, box);
+    g.save();
+    g.translate(r.x, r.y);
+    if (SW.c.grid) drawGrid(g, r.s, 0, meta.w, 0);
+    const V = {s: r.s, tx: 0, ty: 0, thick: 1.4, sw: SW.c};
+    for (const p of [...S.p].sort((a, b) => (a.id === sel) - (b.id === sel))) {
+      g.globalAlpha = p.g ? .55 : 1;
+      drawPerson(g, p, V);
     }
-  }
-  const now = performance.now();
-  if (panelDirty || now - lastPanelAt >= 200) {
-    paintPanels();
-    lastPanelAt = now;
-    panelDirty = false;
-  }
+    g.globalAlpha = 1;
+    g.restore();
+
+    const followId = S.sel ? S.sel.id : -1;
+    if (viewMode === 'solo') {
+      autoFollow();
+      const fbox = $('#fstage'), rc = S.sel && S.sel.rect;
+      $('#ftip').style.display = rc ? 'none' : '';
+      const who = S.sel ? ptag(S.sel.lane, S.sel.slot, '跟随目标') + '已离场，' : '';
+      $('#ftip').textContent = !SW.f.auto
+        ? (who ? who + '等待重新出现' : '在全景画面中点击一名运动员即可跟随')
+        : who + (S.all.hotid >= 0 ? '正在接管近期最快的人'
+               : S.all.now > 0    ? '正在挑选跟随目标…'
+                                  : '全场暂无人在场，有人入场即自动跟随');
+      const fg = prep(fo, fbox);
+      if (rc) {
+        const fr = fitRect(fbox, rc[2], rc[3]);
+        fg.save();
+        fg.translate(fr.x - rc[0] * fr.s, fr.y - rc[1] * fr.s);
+        if (SW.f.grid) drawGrid(fg, fr.s, rc[0], rc[2], S.sel.lane);
+        const FV = {s: fr.s, tx: 0, ty: 0, thick: 2.2, sw: SW.f,
+                    fix: [rc[0], rc[1]], solo: 1};
+        for (const p of S.p)
+          if (p.id === followId) drawPerson(fg, p, FV);
+        fg.restore();
+      }
+    }
+    const now = performance.now();
+    if (panelDirty || now - lastPanelAt >= 200) {
+      paintPanels();
+      lastPanelAt = now;
+      panelDirty = false;
+    }
+  } catch {}
 }
 
 const AUTO_GRACE_SEC = 1.5;
@@ -555,32 +573,61 @@ function paintPanels() {
 }
 )JS"
 R"JS(
-// ── 双维交互：【实时/回放】x【全景/个人】────────────────────────────────────
+// ── 双维交互：【实时/回放】x【全景/个人】+ 实时断线自愈看门狗 ─────────────────
+let lastStatsAt = 0, sseBackoff = 1000, sseRetryTimer = 0;
+let watchTimer = 0, healthTimer = 0, renderLoopStarted = false;
+const imgState = new WeakMap();
+
+function scheduleLiveStatsReconnect() {
+  if (superseded || srcMode !== 'live' || sseRetryTimer) return;
+  const delay = sseBackoff;
+  sseBackoff = Math.min(5000, Math.round(sseBackoff * 1.6));
+  sseRetryTimer = setTimeout(() => {
+    sseRetryTimer = 0;
+    connectLiveStats();
+  }, delay);
+}
 function connectLiveStats() {
   if (superseded || es || !meta || srcMode !== 'live') return;
+  if (sseRetryTimer) { clearTimeout(sseRetryTimer); sseRetryTimer = 0; }
+  lastStatsAt = performance.now();
   es = new EventSource(withPage('stats'));
   es.onmessage = e => {
-    S = JSON.parse(e.data);
-    const srvSel = S.sel ? S.sel.id : -1;
-    if (srvSel === sel) {
-      selPendingUntil = 0;
-    } else if (performance.now() >= selPendingUntil) {
-      sel = srvSel;
-      lostAt = -1;
-      panelDirty = true;
-    }
-    dirty = true;
+    try {
+      S = JSON.parse(e.data);
+      lastStatsAt = performance.now();
+      sseBackoff = 1000;
+      const srvSel = S.sel ? S.sel.id : -1;
+      if (srvSel === sel) {
+        selPendingUntil = 0;
+      } else if (performance.now() >= selPendingUntil) {
+        sel = srvSel;
+        lostAt = -1;
+        panelDirty = true;
+      }
+      dirty = true;
+    } catch {}
   };
   es.onerror = () => {
+    if (es) { es.close(); es = null; }
     if (superseded || srcMode !== 'live') return;
-    hud.textContent = '连接中断，重试中…';
+    hud.textContent = '实时数据重连中…';
     checkPageLease();
+    scheduleLiveStatsReconnect();
   };
 }
+function clearImgStream(img) {
+  const st = imgState.get(img);
+  if (st && st.timer) { clearTimeout(st.timer); st.timer = 0; }
+  img.onload = null;
+  img.onerror = null;
+  img.removeAttribute('src');
+}
 function disconnectLiveStreams() {
+  if (sseRetryTimer) { clearTimeout(sseRetryTimer); sseRetryTimer = 0; }
   if (es) { es.close(); es = null; }
-  cv.onerror = null; cv.removeAttribute('src');
-  fv.onerror = null; fv.removeAttribute('src');
+  clearImgStream(cv);
+  clearImgStream(fv);
 }
 
 function applyLayout(nextSrc, nextView) {
@@ -607,7 +654,7 @@ function applyLayout(nextSrc, nextView) {
       if (viewMode === 'solo') {
         if (!fv.getAttribute('src')) stream(fv, 'follow.mjpg');
       } else {
-        fv.onerror = null; fv.removeAttribute('src');
+        clearImgStream(fv);
       }
     }
   }
@@ -666,6 +713,8 @@ function enterSuperseded() {
   superseded = true;
   disconnectLiveStreams();
   if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  if (watchTimer) { clearInterval(watchTimer); watchTimer = 0; }
+  if (healthTimer) { clearInterval(healthTimer); healthTimer = 0; }
   if (bc) { bc.close(); bc = null; }
   if (typeof rStopAll === 'function') rStopAll();
   hud.textContent = '已由其他页面接管';
@@ -710,7 +759,8 @@ async function claimPage() {
   }
 }
 addEventListener('pageshow', e => { if (e.persisted) location.reload(); });
-
+)JS"
+R"JS(
 // ── 录制与软件更新控制 ────────────────────────────────────────────────────
 let recState = null, lastCompletedRec = -1;
 function paintRec(r) {
@@ -725,7 +775,18 @@ function paintRec(r) {
   $('#rec-box').style.display = '';
   const dot = $('#rec-dot'), txt = $('#rec-txt'), btn = $('#rec-btn');
   $('#rec-auto').checked = !!r.auto;
-  if (r.recording) {
+  const errTip = r.last_error ? `异常: ${r.last_error}` : '';
+  const bufTip = `缓冲 ${r.queue_depth || 0}/${r.queue_cap || 12}` +
+    (r.dropped_frames ? ` · 保护跳过 ${r.dropped_frames} 帧` : '') +
+    (r.restarts ? ` · 自愈 ${r.restarts} 次` : '') +
+    (r.disk_free_gb >= 0 ? ` · 余盘 ${Number(r.disk_free_gb).toFixed(1)} GB` : '');
+  txt.title = errTip ? `${errTip}\n${bufTip}` : bufTip;
+  if (r.recovering || r.healthy === false) {
+    dot.className = 'rec-dot warn';
+    txt.innerHTML = `<i class="rec-dot warn" id="rec-dot"></i>录制自愈中…`;
+    btn.textContent = r.recording ? '停止录制' : '开始录制';
+    btn.classList.toggle('rec', !!r.recording);
+  } else if (r.recording) {
     dot.className = 'rec-dot on';
     const sec = (r.run_duration_sec > 0 ? r.run_duration_sec : r.duration_sec) || 0;
     const m = Math.floor(sec / 60), s = Math.floor(sec % 60);
@@ -745,6 +806,107 @@ function paintRec(r) {
     btn.textContent = '开始录制';
     btn.classList.remove('rec');
   }
+}
+let hwDismissedSig = '';
+if ($('#hw-alert-hide')) {
+  $('#hw-alert-hide').onclick = () => {
+    const bar = $('#hw-alert');
+    if (bar) {
+      hwDismissedSig = bar.dataset.sig || '';
+      bar.style.display = 'none';
+    }
+  };
+}
+function paintHealth(h) {
+  const pill = $('#health-pill');
+  const bar = $('#hw-alert');
+  if (!pill) return;
+  if (!h || h.error) {
+    pill.className = 'hpill warn';
+    pill.innerHTML = '<i></i>服务重连中';
+    pill.title = '正在重连后端健康接口，界面将在恢复后自动刷新';
+    return;
+  }
+  const c = h.connection || {}, r = h.recording || {}, p = h.playback || {}, u = h.upload || {};
+  const hw = h.hardware || {};
+  const hwAlerts = Array.isArray(hw.alerts) ? hw.alerts : [];
+  const issues = [];
+  let hasErr = (c.configured > 0 && c.online === 0);
+  for (const al of hwAlerts) {
+    if (al && al.title) issues.push(al.title);
+    if (al && al.level === 'error') hasErr = true;
+  }
+  if (c.configured > 0 && c.online < c.configured) issues.push(`相机重连中(${c.online}/${c.configured})`);
+  else if (c.stalled_lanes > 0) issues.push(`${c.stalled_lanes}路相机卡顿`);
+  if (r.recovering || r.healthy === false) {
+    issues.push((r.disk_free_gb >= 0 && r.disk_free_gb < 2) ? '磁盘空间不足' : '录制自愈中');
+  }
+  if (p.healthy === false) issues.push('播放连接繁忙');
+  const upFresh = u.ts_ms > 0 && Math.abs(Date.now() - u.ts_ms) < 180000;
+  if (upFresh && u.consecutive_errors > 0) issues.push('上传重试中');
+
+  const hwParts = [];
+  if (hw.nic_matched) {
+    hwParts.push(`${hw.nic_name || '相机网卡'} ${hw.nic_up ? ((hw.link_mbps >= 0 ? hw.link_mbps : '?') + ' Mbps') : '已断开'}`);
+    if (hw.is_usb && hw.usb_speed) hwParts.push(hw.usb_speed);
+    if (hw.nic_up && hw.rx_mbps >= 0) hwParts.push(`入流 ${Number(hw.rx_mbps).toFixed(1)} Mbps`);
+  }
+  if (hw.real_fps > 0) hwParts.push(`实测 ${Number(hw.real_fps).toFixed(1)}/${Number(hw.target_fps || 30).toFixed(1)} fps`);
+  if (hw.reconnects_5m > 0) hwParts.push(`近5分重连 ${hw.reconnects_5m} 次`);
+
+  const lines = [
+    `连接: ${c.online ?? '?'}/${c.configured ?? '?'} 在线` +
+      (c.stalled_lanes ? `（${c.stalled_lanes} 路暂卡顿顶帧中）` : '') +
+      (c.reconnects ? `（累计重连 ${c.reconnects} 次）` : ''),
+    `硬件/网络: ${hwAlerts.length ? hwAlerts.map(a => a.title).join(' / ') : '正常'}` +
+      (hwParts.length ? `（${hwParts.join(' · ')}）` : ''),
+    `录制: ${r.recovering ? '自愈重建中' : r.healthy === false ? '异常保护' : (r.recording ? '录制中' : '正常')}` +
+      (r.disk_free_gb >= 0 ? `（余盘 ${Number(r.disk_free_gb).toFixed(1)} GB，缓冲 ${r.queue_depth || 0}/${r.queue_cap || 12}）` : ''),
+    `播放: ${p.healthy === false ? '繁忙' : '正常'}（活跃连接 ${p.active_conns || 0}/${p.max_conns || 64}` +
+      (p.proxy_active ? '，后台转代理中' : '') + '）',
+    `上传: ${upFresh && u.alive ? (u.consecutive_errors > 0 ? '退避重试中' : '运行正常') : '未启动/待机'}` +
+      (u.ts_ms > 0 ? `（待传 ${u.pending || 0}，已传 ${u.uploaded || 0}）` : ''),
+  ];
+  for (const al of hwAlerts) {
+    if (al && al.detail) lines.push('硬件提示: ' + al.detail);
+  }
+  if (r.last_error) lines.push('录制提示: ' + r.last_error);
+  if (u.last_error) lines.push('上传提示: ' + u.last_error);
+  pill.title = lines.join('\n');
+
+  if (!issues.length) {
+    pill.className = 'hpill ok';
+    const okLabel = (c.live && c.configured > 1) ? `${c.online}路正常` : '系统正常';
+    pill.innerHTML = `<i></i>${okLabel}`;
+  } else {
+    pill.className = hasErr ? 'hpill err' : 'hpill warn';
+    pill.innerHTML = `<i></i>${issues[0]}`;
+  }
+
+  if (bar) {
+    if (!hwAlerts.length) {
+      hwDismissedSig = '';
+      bar.dataset.sig = '';
+      bar.style.display = 'none';
+    } else {
+      const sig = hwAlerts.map(a => a.code || a.title).join('+');
+      bar.dataset.sig = sig;
+      bar.className = (hw.severity === 'error') ? 'err' : '';
+      const msgEl = $('#hw-alert-msg');
+      if (msgEl) {
+        const text = hwAlerts.map(a => `${a.title}：${a.detail}`).join(' ｜ ');
+        msgEl.textContent = text;
+        msgEl.title = text;
+      }
+      bar.style.display = (sig === hwDismissedSig) ? 'none' : 'flex';
+    }
+  }
+}
+function pollHealth() {
+  if (superseded) return;
+  fetch('api/health', {cache: 'no-store'}).then(r => r.ok ? r.json() : null)
+    .then(h => paintHealth(h))
+    .catch(() => paintHealth(null));
 }
 function pollRec() {
   if (superseded) return;
@@ -776,35 +938,85 @@ $('#upd').onclick = () => {
     });
 };
 
-// ── 连接初始化 ────────────────────────────────────────────────────────────
+// ── 连接初始化与自愈看门狗 ────────────────────────────────────────────────
 function stream(img, url) {
   if (superseded || srcMode !== 'live') return;
-  img.onerror = () => setTimeout(() => {
-    if (!superseded && srcMode === 'live' && img.getAttribute('src')) {
-      img.src = withPage(url + '?t=' + Date.now());
-    }
-  }, 1500);
-  img.src = withPage(url + '?t=' + Date.now());
+  let st = imgState.get(img);
+  if (!st) { st = {backoff: 1000, timer: 0, url, startedAt: 0}; imgState.set(img, st); }
+  st.url = url;
+  if (st.timer) { clearTimeout(st.timer); st.timer = 0; }
+  const loadNow = () => {
+    if (superseded || srcMode !== 'live') return;
+    st.startedAt = performance.now();
+    img.src = withPage(url + '?t=' + Date.now());
+  };
+  img.onload = () => { st.backoff = 1000; };
+  img.onerror = () => {
+    if (superseded || srcMode !== 'live' || !img.getAttribute('src')) return;
+    checkPageLease();
+    const wait = st.backoff;
+    st.backoff = Math.min(5000, Math.round(st.backoff * 1.6));
+    if (st.timer) clearTimeout(st.timer);
+    st.timer = setTimeout(() => { st.timer = 0; loadNow(); }, wait);
+  };
+  loadNow();
 }
-applyLayout('live', 'pan');
-claimPage().then(() => {
-  apiFetch('api/update/status').then(r => r.json()).then(u => {
-    if (u && u.supported) $('#upd').style.display = '';
-  }).catch(() => {});
-  pollRec();
-  pollTimer = setInterval(pollRec, 1000);
-  return apiFetch('meta').then(r => r.json());
-}).then(m => {
-  if (superseded) return;
-  meta = m;
-  document.title = `泳池实时分析 ${m.w}x${m.h}`;
-  if (srcMode === 'live') {
-    stream(cv, 'canvas.mjpg');
-    if (viewMode === 'solo') stream(fv, 'follow.mjpg');
+function liveWatchdogTick() {
+  if (superseded || !meta || srcMode !== 'live') return;
+  const now = performance.now();
+  if (!es && !sseRetryTimer) {
     connectLiveStats();
+  } else if (es && lastStatsAt > 0 && now - lastStatsAt > 6500) {
+    // 僵尸 SSE 连接（对端重启/网络半开未触发 onerror）：主动断开并指数退避重建
+    es.close();
+    es = null;
+    hud.textContent = '实时数据静默，正在重连…';
+    checkPageLease();
+    scheduleLiveStatsReconnect();
   }
-  render();
-}).catch(() => { if (!superseded) hud.textContent = '无法连接服务'; });
+  for (const [img, url, need] of [[cv, 'canvas.mjpg', true], [fv, 'follow.mjpg', viewMode === 'solo']]) {
+    if (!need) continue;
+    const st = imgState.get(img);
+    if (!img.getAttribute('src')) {
+      stream(img, url);
+    } else if (st && !st.timer && img.naturalWidth === 0 && now - st.startedAt > 7000) {
+      stream(img, url);
+    }
+  }
+}
+
+applyLayout('live', 'pan');
+let bootBackoff = 1000;
+function bootDashboard() {
+  if (superseded) return;
+  claimPage().then(() => {
+    apiFetch('api/update/status').then(r => r.json()).then(u => {
+      if (u && u.supported) $('#upd').style.display = '';
+    }).catch(() => {});
+    if (!pollTimer) { pollRec(); pollTimer = setInterval(pollRec, 1000); }
+    if (!healthTimer) { pollHealth(); healthTimer = setInterval(pollHealth, 3000); }
+    if (!watchTimer) { watchTimer = setInterval(liveWatchdogTick, 2000); }
+    return apiFetch('meta').then(r => r.json());
+  }).then(m => {
+    if (superseded) return;
+    bootBackoff = 1000;
+    meta = m;
+    document.title = `泳池实时分析 ${m.w}x${m.h}`;
+    if (srcMode === 'live') {
+      stream(cv, 'canvas.mjpg');
+      if (viewMode === 'solo') stream(fv, 'follow.mjpg');
+      connectLiveStats();
+    }
+    if (!renderLoopStarted) { renderLoopStarted = true; render(); }
+  }).catch(() => {
+    if (superseded) return;
+    hud.textContent = '等待服务就绪，自动重试中…';
+    const wait = bootBackoff;
+    bootBackoff = Math.min(5000, Math.round(bootBackoff * 1.5));
+    setTimeout(bootDashboard, wait);
+  });
+}
+bootDashboard();
 )JS"
 R"JS(
 // ── LiDAR 风格日历组件（左右切有数据日期 + 弹出月历网格 + 有数据蓝点）───────
@@ -1004,10 +1216,11 @@ const rplay = $('#rplay'), rseek = $('#rseek'), rtime = $('#rtime'), rrate = $('
 const rsessSel = $('#rsess-sel'), rsessPrev = $('#rsess-prev'), rsessNext = $('#rsess-next');
 const R_CHUNK = 300, R_MAX_CHUNKS = 16;
 let rSessions = [], rDaySessions = [], rCur = null, rSummary = null, rSel = -1;
-let rCache = new Map(), rInflight = new Map();
+let rCache = new Map(), rInflight = new Map(), rChunkRetry = new Map();
 let rTotalFrames = 0, rFollowX = null, rFollowY = null;
 let rLastPanelAt = 0, rRafId = 0, rVfcToken = 0, rAutoPlaySeq = 0;
-let rSeeking = false, rProxyTimer = 0, rProxyMode = '';
+let rSeeking = false, rProxyTimer = 0, rProxyMode = '', rProxyErrs = 0;
+let rVideoErrs = 0, rStallTimer = 0, rRecoverTimer = 0, rRecoverMsg = '';
 
 const rCal = new SessionCalendar($('#rcal'), day => {
   rRefreshDayPicker(day);
@@ -1063,9 +1276,10 @@ function rEnsureChunk(frameIdx) {
   if (rCache.has(start) || rInflight.has(start)) return;
   const sid = rCur.id;
   const p = apiFetch(`api/recordings/${sid}/frames?start=${start}&count=${R_CHUNK}`)
-    .then(r => r.ok ? r.json() : null)
+    .then(r => { if (!r.ok) throw new Error('chunk_http_' + r.status); return r.json(); })
     .then(data => {
       rInflight.delete(start);
+      rChunkRetry.delete(start);
       if (!data || !rCur || rCur.id !== sid) return;
       if (typeof data.total === 'number' && data.total > 0) rTotalFrames = data.total;
       const arr = (data.frames || []).map(adaptRecFrame);
@@ -1076,7 +1290,17 @@ function rEnsureChunk(frameIdx) {
       rCache.set(start, arr);
       if (srcMode === 'replay') rDraw(true);
     })
-    .catch(() => { rInflight.delete(start); });
+    .catch(() => {
+      rInflight.delete(start);
+      if (superseded || !rCur || rCur.id !== sid || srcMode !== 'replay') return;
+      const n = (rChunkRetry.get(start) || 0) + 1;
+      if (n <= 3) {
+        rChunkRetry.set(start, n);
+        setTimeout(() => {
+          if (!superseded && rCur && rCur.id === sid && srcMode === 'replay') rEnsureChunk(start);
+        }, 1000 * (1 << (n - 1)));
+      }
+    });
   rInflight.set(start, p);
 }
 function rGetFrame(idx) {
@@ -1166,17 +1390,20 @@ function rLoadSessions(autoPick) {
 }
 function rCancelProxyPoll() {
   if (rProxyTimer) { clearTimeout(rProxyTimer); rProxyTimer = 0; }
+  rProxyErrs = 0;
 }
-function rHotSwapToProxy(sid) {
-  if (!rCur || rCur.id !== sid || srcMode !== 'replay') return;
-  const wasPlaying = !rv.paused && !rv.ended;
-  const curT = rv.currentTime || 0;
+function rClearRecoveryTimers() {
+  if (rStallTimer) { clearTimeout(rStallTimer); rStallTimer = 0; }
+  if (rRecoverTimer) { clearTimeout(rRecoverTimer); rRecoverTimer = 0; }
+  rRecoverMsg = '';
+}
+function rReloadVideoAt(sid, file, curT, wasPlaying, retryTag) {
+  if (!rCur || rCur.id !== sid || srcMode !== 'replay' || superseded) return;
   const rate = parseFloat(rrate.value) || 1;
-  rProxyMode = 'proxy';
-  rCur.has_playback = true;
   const playSeq = ++rAutoPlaySeq;
   rv.defaultPlaybackRate = rate;
-  rv.src = withPage(`api/recordings/${sid}/playback.mp4`);
+  const suffix = retryTag ? `?r=${retryTag}` : '';
+  rv.src = withPage(`api/recordings/${sid}/${file}${suffix}`);
   rv.load();
   rv.playbackRate = rate;
   const restore = () => {
@@ -1188,6 +1415,14 @@ function rHotSwapToProxy(sid) {
     rDraw(true);
   };
   rv.addEventListener('loadedmetadata', restore, {once: true});
+}
+function rHotSwapToProxy(sid) {
+  if (!rCur || rCur.id !== sid || srcMode !== 'replay') return;
+  const wasPlaying = !rv.paused && !rv.ended;
+  const curT = rv.currentTime || 0;
+  rProxyMode = 'proxy';
+  rCur.has_playback = true;
+  rReloadVideoAt(sid, 'playback.mp4', curT, wasPlaying, 0);
   rPaintNavMeta(rGetFrame(rFrameIdx()));
 }
 function rEnsurePlaybackProxy(sess) {
@@ -1197,8 +1432,9 @@ function rEnsurePlaybackProxy(sess) {
   const poll = () => {
     if (!rCur || rCur.id !== sid || srcMode !== 'replay' || superseded) return;
     apiFetch(`api/recordings/${sid}/prepare_playback`, {method: 'POST'})
-      .then(r => r.ok ? r.json() : null)
+      .then(r => { if (!r.ok) throw new Error('proxy_http_' + r.status); return r.json(); })
       .then(res => {
+        rProxyErrs = 0;
         if (!res || !rCur || rCur.id !== sid) return;
         if (res.status === 'ready') {
           rHotSwapToProxy(sid);
@@ -1210,7 +1446,15 @@ function rEnsurePlaybackProxy(sess) {
           rProxyMode = 'orig';
           rPaintNavMeta(rGetFrame(rFrameIdx()));
         }
-      }).catch(() => {});
+      }).catch(() => {
+        if (!rCur || rCur.id !== sid || srcMode !== 'replay' || superseded) return;
+        if (++rProxyErrs <= 10) {
+          rProxyTimer = setTimeout(poll, 2500);
+        } else {
+          rProxyMode = 'orig';
+          rPaintNavMeta(rGetFrame(rFrameIdx()));
+        }
+      });
   };
   poll();
 }
@@ -1250,6 +1494,8 @@ function rOpenSession(sess, opts) {
   if (!sess) return;
   const o = opts || {};
   rCancelProxyPoll();
+  rClearRecoveryTimers();
+  rVideoErrs = 0;
   const playSeq = ++rAutoPlaySeq;
   rVfcToken++;
   rv.pause();
@@ -1257,6 +1503,7 @@ function rOpenSession(sess, opts) {
   rSummary = null;
   rCache.clear();
   rInflight.clear();
+  rChunkRetry.clear();
   rTotalFrames = (sess.meta && sess.meta.frames) || 0;
   if (sess.day && rCal.day !== sess.day) {
     rCal.select(sess.day);
@@ -1348,7 +1595,9 @@ function rPaintNavMeta(fr) {
   if (!rCur) return;
   const n = fr ? `${fr.n} 人` : '—';
   const fps = num(rFps(), 1) + ' fps';
-  const pill = rProxyMode === 'proxy'
+  const pill = rRecoverMsg
+    ? `<span class="pill busy">${rRecoverMsg}</span>`
+    : rProxyMode === 'proxy'
     ? '<span class="pill ok">流畅硬解</span>'
     : rProxyMode === 'building'
     ? '<span class="pill busy">生成流畅缓存…</span>'
@@ -1383,61 +1632,62 @@ function rPaintLiveMetrics(fr) {
 }
 function rDraw(forcePanel, mediaTime) {
   if (srcMode !== 'replay' || !rCur) return;
-  const dims = rCanonicalDims();
-  const idx = rFrameIdx(mediaTime);
-  const dur = isFinite(rv.duration) && rv.duration > 0 ? rv.duration : ((rCur.meta && rCur.meta.duration_sec) || 0);
-  const curT = (typeof mediaTime === 'number' && isFinite(mediaTime)) ? mediaTime : (rv.currentTime || 0);
-  if (!rSeeking && dur > 0) rseek.value = Math.round(Math.min(1, curT / dur) * 1000);
-  rtime.textContent = `${fmtSec(curT)} / ${fmtSec(dur)} · 帧 ${idx}/${rTotalFrames}`;
+  try {
+    const dims = rCanonicalDims();
+    const idx = rFrameIdx(mediaTime);
+    const dur = isFinite(rv.duration) && rv.duration > 0 ? rv.duration : ((rCur.meta && rCur.meta.duration_sec) || 0);
+    const curT = (typeof mediaTime === 'number' && isFinite(mediaTime)) ? mediaTime : (rv.currentTime || 0);
+    if (!rSeeking && dur > 0) rseek.value = Math.round(Math.min(1, curT / dur) * 1000);
+    rtime.textContent = `${fmtSec(curT)} / ${fmtSec(dur)} · 帧 ${idx}/${rTotalFrames}`;
 
-  const fr = rGetFrame(idx);
-  const box = $('#rstage'), r = fitRect(box, dims.w, dims.h), g = prep(ro, box);
-  g.save();
-  g.translate(r.x, r.y);
-  if (meta && SW.c.grid) drawGrid(g, r.s, 0, dims.w, 0);
-  if (meta && fr) {
-    const V = {s: r.s, tx: 0, ty: 0, thick: 1.4, sw: SW.c, sel: rSel};
-    for (const p of [...fr.p].sort((a, b) => (a.id === rSel) - (b.id === rSel))) {
-      g.globalAlpha = p.g ? .55 : 1;
-      drawPerson(g, p, V);
+    const fr = rGetFrame(idx);
+    const box = $('#rstage'), r = fitRect(box, dims.w, dims.h), g = prep(ro, box);
+    g.save();
+    g.translate(r.x, r.y);
+    if (meta && SW.c.grid) drawGrid(g, r.s, 0, dims.w, 0);
+    if (meta && fr) {
+      const V = {s: r.s, tx: 0, ty: 0, thick: 1.4, sw: SW.c, sel: rSel};
+      for (const p of [...fr.p].sort((a, b) => (a.id === rSel) - (b.id === rSel))) {
+        g.globalAlpha = p.g ? .55 : 1;
+        drawPerson(g, p, V);
+      }
+      g.globalAlpha = 1;
     }
-    g.globalAlpha = 1;
-  }
-  g.restore();
+    g.restore();
 
-  if (viewMode === 'solo') {
-    const fbox = $('#rfstage');
-    const vg = prep(rfv, fbox), og = prep(rfo, fbox);
-    if (rSel >= 0) {
-      const p = fr ? fr.p.find(q => q.id === rSel) : null;
-      if (p) {
-        const rc = rFollowCrop(p, dims.w, dims.h, rv.paused);
-        const fit = fitRect(fbox, rc[2], rc[3]);
-        if (rv.readyState >= 2 && rv.videoWidth > 0 && rv.videoHeight > 0) {
-          // 将原画逻辑裁切矩形映射到实际视频源分辨率（2560p 代理或 5K 原画均精确对齐）
-          const sx = rv.videoWidth / dims.w, sy = rv.videoHeight / dims.h;
-          vg.drawImage(rv, rc[0] * sx, rc[1] * sy, rc[2] * sx, rc[3] * sy,
-                       fit.x, fit.y, rc[2] * fit.s, rc[3] * fit.s);
+    if (viewMode === 'solo') {
+      const fbox = $('#rfstage');
+      const vg = prep(rfv, fbox), og = prep(rfo, fbox);
+      if (rSel >= 0) {
+        const p = fr ? fr.p.find(q => q.id === rSel) : null;
+        if (p) {
+          const rc = rFollowCrop(p, dims.w, dims.h, rv.paused);
+          const fit = fitRect(fbox, rc[2], rc[3]);
+          if (rv.readyState >= 2 && rv.videoWidth > 0 && rv.videoHeight > 0) {
+            const sx = rv.videoWidth / dims.w, sy = rv.videoHeight / dims.h;
+            vg.drawImage(rv, rc[0] * sx, rc[1] * sy, rc[2] * sx, rc[3] * sy,
+                         fit.x, fit.y, rc[2] * fit.s, rc[3] * fit.s);
+          }
+          og.save();
+          og.translate(fit.x - rc[0] * fit.s, fit.y - rc[1] * fit.s);
+          if (meta && SW.f.grid) drawGrid(og, fit.s, rc[0], rc[2], p.ln);
+          if (meta) drawPerson(og, p, {s: fit.s, tx: 0, ty: 0, thick: 2.2, sw: SW.f, fix: [rc[0], rc[1]], solo: 1, sel: rSel});
+          og.restore();
+        } else {
+          og.fillStyle = '#8b949e';
+          og.font = '13px system-ui';
+          og.textAlign = 'center';
+          og.fillText('当前帧未检测到该运动员，拖动进度条或点击其他运动员', fbox.clientWidth / 2, fbox.clientHeight / 2);
         }
-        og.save();
-        og.translate(fit.x - rc[0] * fit.s, fit.y - rc[1] * fit.s);
-        if (meta && SW.f.grid) drawGrid(og, fit.s, rc[0], rc[2], p.ln);
-        if (meta) drawPerson(og, p, {s: fit.s, tx: 0, ty: 0, thick: 2.2, sw: SW.f, fix: [rc[0], rc[1]], solo: 1, sel: rSel});
-        og.restore();
-      } else {
-        og.fillStyle = '#8b949e';
-        og.font = '13px system-ui';
-        og.textAlign = 'center';
-        og.fillText('当前帧未检测到该运动员，拖动进度条或点击其他运动员', fbox.clientWidth / 2, fbox.clientHeight / 2);
       }
     }
-  }
-  const now = performance.now();
-  if (forcePanel || now - rLastPanelAt >= 200) {
-    rPaintNavMeta(fr);
-    rPaintLiveMetrics(fr);
-    rLastPanelAt = now;
-  }
+    const now = performance.now();
+    if (forcePanel || now - rLastPanelAt >= 200) {
+      rPaintNavMeta(fr);
+      rPaintLiveMetrics(fr);
+      rLastPanelAt = now;
+    }
+  } catch {}
 }
 function rScheduleFrame(token) {
   if (srcMode !== 'replay' || rv.paused || rv.ended || token !== rVfcToken) return;
@@ -1480,6 +1730,7 @@ function rOnViewChange() {
 }
 function rOnLeave() {
   rCancelProxyPoll();
+  rClearRecoveryTimers();
   rAutoPlaySeq++;
   rVfcToken++;
   rv.pause();
@@ -1561,7 +1812,59 @@ rv.addEventListener('ended', () => {
   }
 });
 rv.addEventListener('loadedmetadata', () => { rDraw(true); });
-rv.addEventListener('seeked', () => { rFollowX = rFollowY = null; rDraw(true); });
+rv.addEventListener('seeked', () => { rClearRecoveryTimers(); rFollowX = rFollowY = null; rDraw(true); });
+rv.addEventListener('playing', () => {
+  rVideoErrs = 0;
+  if (rStallTimer) { clearTimeout(rStallTimer); rStallTimer = 0; }
+  if (rRecoverMsg) { rRecoverMsg = ''; rPaintNavMeta(rGetFrame(rFrameIdx())); }
+});
+rv.addEventListener('canplay', () => {
+  if (rRecoverMsg) { rRecoverMsg = ''; rPaintNavMeta(rGetFrame(rFrameIdx())); }
+});
+rv.addEventListener('error', () => {
+  if (superseded || srcMode !== 'replay' || !rCur || !rv.getAttribute('src')) return;
+  const sid = rCur.id, curT = rv.currentTime || 0, wasPlaying = !rv.paused && !rv.ended;
+  checkPageLease();
+  if (rProxyMode === 'proxy') {
+    // 流畅代理读取或解码失败：立刻无缝回退到原画 video.mp4，绝不黑屏卡死
+    rProxyMode = 'orig';
+    rCur.has_playback = false;
+    rRecoverMsg = '已切回原画恢复…';
+    rPaintNavMeta(rGetFrame(rFrameIdx()));
+    rReloadVideoAt(sid, 'video.mp4', curT, wasPlaying, Date.now());
+    return;
+  }
+  if (rVideoErrs < 3) {
+    const n = ++rVideoErrs;
+    rRecoverMsg = `回放重连中(${n}/3)…`;
+    rPaintNavMeta(rGetFrame(rFrameIdx()));
+    const delay = n === 1 ? 800 : n === 2 ? 2000 : 4000;
+    if (rRecoverTimer) clearTimeout(rRecoverTimer);
+    rRecoverTimer = setTimeout(() => {
+      rRecoverTimer = 0;
+      rReloadVideoAt(sid, 'video.mp4', curT, wasPlaying, Date.now());
+    }, delay);
+  } else {
+    rRecoverMsg = '视频加载失败，点刷新或切场次重试';
+    rPaintNavMeta(rGetFrame(rFrameIdx()));
+  }
+});
+function rArmStallWatchdog() {
+  if (superseded || srcMode !== 'replay' || !rCur || rv.paused || rv.ended || rStallTimer) return;
+  const sid = rCur.id, snapT = rv.currentTime || 0;
+  rStallTimer = setTimeout(() => {
+    rStallTimer = 0;
+    if (superseded || srcMode !== 'replay' || !rCur || rCur.id !== sid || rv.paused || rv.ended) return;
+    if (Math.abs((rv.currentTime || 0) - snapT) < 0.01 && rv.readyState < 3) {
+      rRecoverMsg = '缓冲恢复中…';
+      rPaintNavMeta(rGetFrame(rFrameIdx()));
+      const file = rProxyMode === 'proxy' ? 'playback.mp4' : 'video.mp4';
+      rReloadVideoAt(sid, file, snapT, true, Date.now());
+    }
+  }, 4500);
+}
+rv.addEventListener('stalled', rArmStallWatchdog);
+rv.addEventListener('waiting', rArmStallWatchdog);
 addEventListener('keydown', e => {
   if (srcMode !== 'replay') return;
   if (e.target && /^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName)) return;

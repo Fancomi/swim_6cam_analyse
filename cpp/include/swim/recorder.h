@@ -84,7 +84,7 @@ struct RecordOptions {
 class AutoRecorder {
  public:
   AutoRecorder(const RecordOptions& opt, int w, int h, double fps,
-               float ppm, float kpt_thr);
+               float ppm, float kpt_thr, bool live = false);
   ~AutoRecorder();
 
   AutoRecorder(const AutoRecorder&) = delete;
@@ -199,7 +199,7 @@ class AutoRecorder {
   void enqueue_close(const char* reason, const std::string& next_sid,
                      bool is_final, bool faulted);
   void handle_write_error(const std::string& err);
-  void rollover_session();
+  void rollover_session(const char* reason = "segment_rollover");
   void write_aligned_frame(const RecItem& item);
   void recycle_buf(std::vector<uint8_t>&& buf);
   void update_writer_snap();
@@ -212,6 +212,7 @@ class AutoRecorder {
   int           w_ = 0, h_ = 0;
   double        fps_ = 30.0;
   float         ppm_ = 100.f, kpt_thr_ = 0.4f;
+  bool          live_ = false;
   size_t        frame_bytes_ = 0;
 
   // 触发状态机（仅后处理线程写）
@@ -219,6 +220,7 @@ class AutoRecorder {
   bool        manual_           = false;
   double      above_sec_        = 0.0;
   double      below_sec_        = 0.0;
+  double      last_frame_ms_    = 0.0;
   int         last_n_real_      = 0;
   double      last_drop_log_ms_ = 0.0;
 
